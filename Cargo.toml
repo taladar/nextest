@@ -11,6 +11,7 @@ members = [
   "nextest-runner",
   "workspace-hack",
 ]
+exclude = ["vendor/sapling-streampager"]
 
 [workspace.package]
 rust-version = "1.91"
@@ -118,9 +119,9 @@ sapling-streampager = "0.12.0"
 rustls = { version = "0.23.46", default-features = false }
 # rustls-webpki 0.103.16 distrusts the compromised eMudhra intermediates (2026-10-20).
 rustls-webpki = { version = "0.103.16", default-features = false }
-self_update = { version = "0.44.0", default-features = false, features = [
+self_update = { version = "1.3.3", default-features = false, features = [
     "archive-tar",
-    "compression-flate2",
+    "compression-tar-gz",
     # nextest only uses self_update for archive extraction (ArchiveKind,
     # Compression, Extract), not its HTTP client. But self_update's Download
     # struct unconditionally calls http_client::get, so at least one HTTP
@@ -197,6 +198,8 @@ strip = "none"
 
 [patch.crates-io]
 nextest-workspace-hack = { path = "workspace-hack" }
+# Vendored copy of sapling-streampager 0.12.0 with lru raised to 0.18.2 (RUSTSEC-2026-0253).
+sapling-streampager = { path = "vendor/sapling-streampager" }
 
 # Uncomment for testing.
 # cargo_metadata = { path = "../cargo_metadata" }
