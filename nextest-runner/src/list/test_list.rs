@@ -20,6 +20,7 @@ use crate::{
         RustBuildMeta, Styles, TestListState,
     },
     partition::{Partitioner, PartitionerBuilder, PartitionerScope},
+    ration::{TestTiming, remaining_times},
     reuse_build::PathMapper,
     run_mode::NextestRunMode,
     runner::{Interceptor, VersionEnvVars},
@@ -47,6 +48,7 @@ use quick_junit::ReportUuid;
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::{Borrow, Cow},
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fmt,
@@ -1283,21 +1285,31 @@ impl<'a> TestPriorityQueue<'a> {
         Self { tests }
     }
 
-    /// Orders tests of the same priority by `duration`, longest first.
+    /// Orders tests of the same priority by how long the run needs at least
+    /// from their start, longest first. See [`remaining_times`].
     ///
-    /// Used with rationd's projections (fork-only). The sort is stable, so
-    /// tests of the same priority and duration keep their order.
-    pub(crate) fn longest_first(
+    /// Used with rationd's projections (fork-only). The sorts are stable, so
+    /// tests that are equal in this respect keep their order.
+    pub(crate) fn longest_first<G: Eq + Hash>(
         mut self,
-        duration: impl Fn(&TestInstance<'a>) -> Duration,
+        timing: impl Fn(&TestInstanceWithSettings<'a>) -> TestTiming<G>,
     ) -> Self {
-        self.tests.sort_by_key(|test| {
+        // The tests of each group start longest first.
+        self.tests.sort_by_cached_key(|test| {
             (
                 test.settings.priority(),
-                std::cmp::Reverse(duration(&test.instance)),
+                Reverse(timing(test).duration.unwrap_or(Duration::MAX)),
             )
         });
-        self
+        let timings: Vec<_> = self.tests.iter().map(timing).collect();
+        let mut tests: Vec<_> = remaining_times(&timings)
+            .into_iter()
+            .zip(self.tests)
+            .collect();
+        tests.sort_by_key(|(time, test)| (test.settings.priority(), Reverse(*time)));
+        Self {
+            tests: tests.into_iter().map(|(_, test)| test).collect(),
+        }
     }
 }
 

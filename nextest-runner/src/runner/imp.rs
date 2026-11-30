@@ -15,7 +15,7 @@ use crate::{
     },
     input::{InputHandler, InputHandlerKind, InputHandlerStatus},
     list::{OwnedTestInstanceId, TestInstanceId, TestInstanceWithSettings, TestList},
-    ration::RationClient,
+    ration::{RationClient, TestTiming},
     reporter::events::{ReporterEvent, RunOutcome, StressIndex},
     runner::ExecutorEvent,
     signal::{SignalHandler, SignalHandlerKind},
@@ -30,7 +30,7 @@ use nextest_metadata::FilterMatch;
 use quick_junit::ReportUuid;
 use semver::Version;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     convert::Infallible,
     fmt,
     num::NonZero,
@@ -765,7 +765,7 @@ impl<'a> TestRunnerInner<'a> {
             };
 
             // groups is going to be passed to future_queue_grouped.
-            let groups = self
+            let groups: BTreeMap<_, _> = self
                 .profile
                 .test_group_config()
                 .iter()
@@ -778,7 +778,8 @@ impl<'a> TestRunnerInner<'a> {
                         config.max_threads.compute()
                     };
                     (group_name, max_threads)
-                });
+                })
+                .collect();
 
             let setup_script_data = Arc::new(script_data);
 
@@ -786,15 +787,18 @@ impl<'a> TestRunnerInner<'a> {
 
             let mut tests = self.test_list.to_priority_queue(self.profile);
             if !durations.is_empty() {
-                // With rationd, run the longest tests first, so that the run
-                // doesn't end waiting for one long test started late. Tests
-                // without any history count as the longest, since they may be.
-                tests = tests.longest_first(|test| {
-                    durations
-                        .get(&test.id())
-                        .copied()
-                        .flatten()
-                        .unwrap_or(Duration::MAX)
+                // With rationd, start the tests first that the rest of the run
+                // has to wait for the longest: long tests, and the tests of
+                // groups that need long in total.
+                tests = tests.longest_first(|test| TestTiming {
+                    duration: durations.get(&test.instance.id()).copied().flatten(),
+                    threads_required: test.settings.threads_required().compute(self.test_threads),
+                    group: match test.settings.test_group() {
+                        TestGroup::Global => None,
+                        TestGroup::Custom(name) => groups.get(name).map(|max_threads| {
+                            (name.clone(), (*max_threads).min(self.test_threads))
+                        }),
+                    },
                 });
             }
             let run_tests_fut = futures::stream::iter(tests)

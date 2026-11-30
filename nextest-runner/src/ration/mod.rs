@@ -17,8 +17,10 @@
 
 mod imp;
 mod measure;
+mod order;
 
 pub(crate) use imp::*;
 #[cfg(unix)]
 pub(crate) use measure::run_measured;
 pub(crate) use measure::{MEASURE_ENV, Measurement};
+pub(crate) use order::{TestTiming, remaining_times};
