@@ -55,7 +55,15 @@ const CLIENT_NAME: &str = "cargo-nextest";
 /// How long the connection and the handshake may take.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long a `plan` reply may take. rationd looks up the history of every
+/// The number of keys per `plan` request.
+///
+/// rationd closes the connection on a message over 1 MiB, which the keys of a
+/// few thousand tests exceed. It also serves nothing else while it answers a
+/// request, not even the jobserver tokens other builds wait for, so each
+/// request must be quick.
+const PLAN_BATCH: usize = 100;
+
+/// How long planning all tests may take. rationd looks up the history of every
 /// key, which takes a while for thousands of tests.
 const PLAN_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -253,21 +261,20 @@ impl RationClient {
     /// Asks for the projected duration of each key, in order.
     ///
     /// `None` for a key without any history, not even of its binary. Returns
-    /// `None` altogether if rationd doesn't answer.
+    /// `None` altogether if rationd doesn't answer. Asks in batches of
+    /// [`PLAN_BATCH`] keys.
     pub(crate) async fn plan(&self, keys: Vec<RationKey>) -> Option<Vec<Option<Duration>>> {
         let count = keys.len();
-        let (reply, response) = oneshot::channel();
-        self.commands.send(Command::Plan { keys, reply }).ok()?;
-        match tokio::time::timeout(PLAN_TIMEOUT, response).await {
-            Ok(Ok(Some(durations))) if durations.len() == count => Some(durations),
-            Ok(Ok(Some(durations))) => {
+        match tokio::time::timeout(PLAN_TIMEOUT, self.plan_batches(&keys)).await {
+            Ok(Some(durations)) if durations.len() == count => Some(durations),
+            Ok(Some(durations)) => {
                 debug!(
                     "rationd planned {} of {count} tests, not ordering by duration",
                     durations.len()
                 );
                 None
             }
-            Ok(Ok(None) | Err(_)) => {
+            Ok(None) => {
                 debug!("rationd did not plan the tests, not ordering by duration");
                 None
             }
@@ -276,6 +283,22 @@ impl RationClient {
                 None
             }
         }
+    }
+
+    /// Asks for the projected durations batch by batch, `None` if rationd
+    /// doesn't answer one of them.
+    async fn plan_batches(&self, keys: &[RationKey]) -> Option<Vec<Option<Duration>>> {
+        let mut durations = Vec::with_capacity(keys.len());
+        for batch in keys.chunks(PLAN_BATCH) {
+            let (reply, response) = oneshot::channel();
+            let command = Command::Plan {
+                keys: batch.to_vec(),
+                reply,
+            };
+            self.commands.send(command).ok()?;
+            durations.extend(response.await.ok()??);
+        }
+        Some(durations)
     }
 
     /// Waits until rationd admits a test.
@@ -966,6 +989,44 @@ mod tests {
             ..RationUsage::default()
         });
         drop(grant);
+        server.await.expect("server checks passed");
+    }
+
+    #[tokio::test]
+    async fn large_plans_are_sent_in_batches() {
+        let (_dir, path, listener) = socket();
+        let total = PLAN_BATCH * 2 + 1;
+        let server = tokio::spawn(async move {
+            let mut server = FakeRationd::accept(&listener, PROTOCOL_VERSION).await;
+            let mut sizes = Vec::new();
+            while sizes.iter().sum::<usize>() < total {
+                let plan = server.receive().await;
+                let keys = plan["keys"].as_array().expect("keys").clone();
+                sizes.push(keys.len());
+                // The duration is the number in the test's name.
+                let projections: Vec<Value> = keys
+                    .iter()
+                    .map(|key| {
+                        let test = key["test"].as_str().expect("test name");
+                        json!({ "key": key, "duration_ms": test.parse::<u64>().expect("number") })
+                    })
+                    .collect();
+                server
+                    .send(json!({ "type": "projections", "projections": projections }))
+                    .await;
+            }
+            assert_eq!(sizes, [PLAN_BATCH, PLAN_BATCH, 1]);
+        });
+        let client = RationClient::connect_at(&path, "/repo/.git".to_owned(), None)
+            .await
+            .expect("connected");
+        let keys = (0..total)
+            .map(|number| client.key("my-crate", &number.to_string()))
+            .collect();
+        let expected: Vec<_> = (0..total)
+            .map(|number| Some(Duration::from_millis(number as u64)))
+            .collect();
+        assert_eq!(client.plan(keys).await, Some(expected), "all, in order");
         server.await.expect("server checks passed");
     }
 
