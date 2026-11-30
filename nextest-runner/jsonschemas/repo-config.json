@@ -291,6 +291,17 @@
             "$ref": "#/$defs/DeserializedOverride"
           }
         },
+        "ration-test-threads": {
+          "description": "Number of threads to run tests with while rationd admits them\n(fork-only); an upper bound only.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TestThreads"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "retries": {
           "description": "Retry policy for failed tests.",
           "anyOf": [
@@ -497,6 +508,27 @@
           "anyOf": [
             {
               "$ref": "#/$defs/TestPriority"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ration-claims": {
+          "description": "Named resources matching tests hold in rationd while they run, such as\ntest accounts (fork-only).",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/RationClaim"
+          }
+        },
+        "ration-cost": {
+          "description": "The cost rationd assumes for matching tests while they have no\nhistory (fork-only).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RationCostConfig"
             },
             {
               "type": "null"
@@ -929,6 +961,51 @@
         }
       ]
     },
+    "RationClaim": {
+      "description": "A named resource a test holds while it runs, in rationd's claim syntax\n(fork-only).\n\n`name` holds one unit, `name:N` holds N units, and `name:read` is a read\nhold shared with other read holds. rationd configures each resource's\ncapacity, for example the number of test accounts on a grid, and enforces\nit across all clients on the machine.",
+      "type": "string"
+    },
+    "RationCostConfig": {
+      "description": "The cost rationd assumes for matching tests while they have no history of\ntheir own (fork-only).\n\nOnce a test has been measured, rationd projects its cost from its history\ninstead. Without this setting, a test without history costs what its\nbinary's other tests cost, else rationd's configured default.",
+      "type": "object",
+      "properties": {
+        "cpu": {
+          "description": "CPU cores. Defaults to the test's `threads-required`.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "default": null
+        },
+        "gpu": {
+          "description": "The share of the GPU, from 0 to 1.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double",
+          "default": null
+        },
+        "mem": {
+          "description": "Anonymous memory, for example `\"4GiB\"`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "vram": {
+          "description": "GPU memory, for example `\"2GiB\"`.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
     "ReportSkipPolicy": {
       "description": "Controls which skipped tests are emitted as `<testcase>` elements with a\n`<skipped>` child in machine-readable reports such as JUnit XML output.\n\nSkipped tests are not emitted by default to keep machine-readable output\nstable. This setting opts in to reporting some or all of them.",
       "oneOf": [
@@ -1332,6 +1409,11 @@
         "max-threads": {
           "description": "Maximum number of threads this test group may use concurrently.",
           "$ref": "#/$defs/TestThreads"
+        },
+        "ration-managed": {
+          "description": "Ignore `max-threads` while rationd admits the tests (fork-only).\n\nrationd then limits the group's concurrency by live resource\npressure, with costs projected from each test's history. Without\nrationd, `max-threads` applies as usual.",
+          "type": "boolean",
+          "default": false
         }
       },
       "additionalProperties": false,

@@ -279,7 +279,7 @@ impl<'a> ExecutorContext<'a> {
         // Wait for rationd before the test counts as started, so that the
         // time spent queued neither shows as running nor counts toward the
         // slow timeout.
-        let grant = match self.wait_for_admission(&test.instance).await {
+        let grant = match self.wait_for_admission(&test.instance, &settings).await {
             Admission::Granted(grant) => Some(grant),
             Admission::RunWithout => None,
             Admission::Cancelled => return,
@@ -458,7 +458,11 @@ impl<'a> ExecutorContext<'a> {
     }
 
     /// Waits until rationd admits a test, if rationd is in use.
-    async fn wait_for_admission(&self, test_instance: &TestInstance<'a>) -> Admission {
+    async fn wait_for_admission(
+        &self,
+        test_instance: &TestInstance<'a>,
+        settings: &TestSettings<'a>,
+    ) -> Admission {
         let Some(ration) = &self.ration else {
             return Admission::RunWithout;
         };
@@ -470,8 +474,14 @@ impl<'a> ExecutorContext<'a> {
         let request = AdmissionRequest {
             key: ration.key(binary_id, test_instance.name.as_str()),
             label: format!("nextest {binary_id} {}", test_instance.name),
-            claims: Vec::new(),
-            default_cost: None,
+            claims: settings
+                .ration_claims()
+                .iter()
+                .map(|claim| claim.as_str().to_owned())
+                .collect(),
+            default_cost: settings
+                .ration_cost()
+                .map(|cost| cost.to_cost(settings.threads_required().compute(self.test_threads))),
         };
         tokio::select! {
             grant = ration.acquire(request) => match grant {

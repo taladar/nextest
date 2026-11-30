@@ -1144,6 +1144,13 @@ impl<'cfg> EvaluatableProfile<'cfg> {
         profile_field!(self.test_threads)
     }
 
+    /// Returns the number of threads to run against while rationd admits the
+    /// tests (fork-only). rationd's admission is then the real limit, so this
+    /// is only an upper bound.
+    pub fn ration_test_threads(&self) -> TestThreads {
+        profile_field!(self.ration_test_threads)
+    }
+
     /// Returns the number of threads required for each test.
     pub fn threads_required(&self) -> ThreadsRequired {
         profile_field!(self.threads_required)
@@ -1612,6 +1619,7 @@ struct StoreConfigImpl {
 #[derive(Clone, Debug)]
 pub(in crate::config) struct DefaultProfileImpl {
     test_threads: TestThreads,
+    ration_test_threads: TestThreads,
     threads_required: ThreadsRequired,
     run_extra_args: Vec<String>,
     retries: RetryPolicy,
@@ -1638,6 +1646,9 @@ impl DefaultProfileImpl {
             test_threads: p
                 .test_threads
                 .expect("test-threads present in default profile"),
+            ration_test_threads: p
+                .ration_test_threads
+                .expect("ration-test-threads present in default profile"),
             threads_required: p
                 .threads_required
                 .expect("threads-required present in default profile"),
@@ -1726,6 +1737,10 @@ pub(in crate::config) struct CustomProfileImpl {
     /// Number of threads to run tests with.
     #[serde(default)]
     test_threads: Option<TestThreads>,
+    /// Number of threads to run tests with while rationd admits them
+    /// (fork-only); an upper bound only.
+    #[serde(default)]
+    ration_test_threads: Option<TestThreads>,
     /// Number of threads (slots) each test reserves from the pool.
     #[serde(default)]
     threads_required: Option<ThreadsRequired>,

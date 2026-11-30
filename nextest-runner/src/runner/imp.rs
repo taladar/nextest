@@ -359,13 +359,6 @@ impl TestRunnerBuilder {
         double_spawn: DoubleSpawnInfo,
         target_runner: TargetRunner,
     ) -> Result<TestRunner<'a>, TestRunnerBuildError> {
-        let test_threads = match self.capture_strategy {
-            CaptureStrategy::None => 1,
-            CaptureStrategy::Combined | CaptureStrategy::Split => self
-                .test_threads
-                .unwrap_or_else(|| profile.test_threads())
-                .compute(),
-        };
         let max_fail = self.max_fail.unwrap_or_else(|| profile.max_fail());
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -373,6 +366,30 @@ impl TestRunnerBuilder {
             .thread_name("nextest-runner-worker")
             .build()
             .map_err(TestRunnerBuildError::TokioRuntimeCreate)?;
+
+        // Admission by rationd (fork-only). Not under a debugger or tracer,
+        // which run a single test interactively. The runtime runs the
+        // connection from here on.
+        let ration = match self.interceptor {
+            Interceptor::None => {
+                runtime.block_on(RationClient::connect(test_list.workspace_root()))
+            }
+            Interceptor::Debugger(_) | Interceptor::Tracer(_) => None,
+        };
+        let test_threads = match self.capture_strategy {
+            CaptureStrategy::None => 1,
+            CaptureStrategy::Combined | CaptureStrategy::Split => self
+                .test_threads
+                .unwrap_or_else(|| {
+                    if ration.is_some() {
+                        profile.ration_test_threads()
+                    } else {
+                        profile.test_threads()
+                    }
+                })
+                .compute(),
+        };
+
         let _guard = runtime.enter();
 
         // signal_handler.build() must be called from within the guard.
@@ -387,6 +404,7 @@ impl TestRunnerBuilder {
                 profile,
                 test_list,
                 test_threads,
+                ration,
                 double_spawn,
                 target_runner,
                 capture_strategy: self.capture_strategy,
@@ -564,6 +582,8 @@ struct TestRunnerInner<'a> {
     profile: &'a EvaluatableProfile<'a>,
     test_list: &'a TestList<'a>,
     test_threads: usize,
+    // The connection to rationd, if it admits the tests (fork-only).
+    ration: Option<RationClient>,
     double_spawn: DoubleSpawnInfo,
     target_runner: TargetRunner,
     capture_strategy: CaptureStrategy,
@@ -610,15 +630,8 @@ impl<'a> TestRunnerInner<'a> {
             self.expected_outstanding.clone(),
         );
 
-        // Admission by rationd (fork-only). Not under a debugger or tracer,
-        // which run a single test interactively.
-        let ration = match self.interceptor {
-            Interceptor::None => self
-                .runtime
-                .block_on(RationClient::connect(self.test_list.workspace_root())),
-            Interceptor::Debugger(_) | Interceptor::Tracer(_) => None,
-        };
-        let durations = ration
+        let durations = self
+            .ration
             .as_ref()
             .map(|ration| self.projected_durations(ration))
             .unwrap_or_default();
@@ -635,7 +648,7 @@ impl<'a> TestRunnerInner<'a> {
             self.force_flaky_result,
             self.interceptor.clone(),
             self.version_env_vars.clone(),
-            ration,
+            self.ration.clone(),
             dispatcher_cx.cancel_receiver(),
         );
 
@@ -756,7 +769,16 @@ impl<'a> TestRunnerInner<'a> {
                 .profile
                 .test_group_config()
                 .iter()
-                .map(|(group_name, config)| (group_name, config.max_threads.compute()));
+                .map(|(group_name, config)| {
+                    // While rationd admits the tests, it limits the groups
+                    // marked as managed by it (fork-only).
+                    let max_threads = if config.ration_managed && self.ration.is_some() {
+                        self.test_threads
+                    } else {
+                        config.max_threads.compute()
+                    };
+                    (group_name, max_threads)
+                });
 
             let setup_script_data = Arc::new(script_data);
 

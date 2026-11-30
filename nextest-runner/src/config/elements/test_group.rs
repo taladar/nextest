@@ -157,6 +157,14 @@ impl fmt::Display for CustomTestGroup {
 pub struct TestGroupConfig {
     /// Maximum number of threads this test group may use concurrently.
     pub max_threads: TestThreads,
+
+    /// Ignore `max-threads` while rationd admits the tests (fork-only).
+    ///
+    /// rationd then limits the group's concurrency by live resource
+    /// pressure, with costs projected from each test's history. Without
+    /// rationd, `max-threads` applies as usual.
+    #[serde(default)]
+    pub ration_managed: bool,
 }
 
 #[cfg(test)]

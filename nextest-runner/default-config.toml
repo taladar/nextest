@@ -24,6 +24,13 @@ flaky-result = "pass"
 # overridden through the `--test-threads` option.
 test-threads = "num-cpus"
 
+# Fork-only: the number of threads to run tests with while rationd, a
+# machine-wide resource broker, admits each test by live resource pressure.
+# Admission is then the real limit, so this is only an upper bound. Without
+# rationd, `test-threads` applies. Overridden through the `--test-threads`
+# option as well.
+ration-test-threads = "num-cpus"
+
 # Number of threads (slots) each test reserves from the pool. Generally used in
 # overrides to mark certain tests as heavier than others; can also be set as a
 # global default.

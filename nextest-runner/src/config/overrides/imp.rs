@@ -8,8 +8,8 @@ use crate::{
             PreBuildPlatform,
         },
         elements::{
-            FlakyResult, JunitFlakyFailStatus, LeakTimeout, ReportSkipPolicy, RetryPolicy,
-            SlowTimeout, TestGroup, TestPriority, ThreadsRequired,
+            FlakyResult, JunitFlakyFailStatus, LeakTimeout, RationClaim, RationCostConfig,
+            ReportSkipPolicy, RetryPolicy, SlowTimeout, TestGroup, TestPriority, ThreadsRequired,
         },
         scripts::{
             CompiledProfileScripts, DeserializedProfileScriptConfig, ScriptId, WrapperScriptConfig,
@@ -117,6 +117,8 @@ pub struct TestSettings<'p, Source = ()> {
     junit_store_failure_output: (bool, Source),
     junit_report_skipped: (ReportSkipPolicy, Source),
     junit_flaky_fail_status: (JunitFlakyFailStatus, Source),
+    ration_cost: Option<(&'p RationCostConfig, Source)>,
+    ration_claims: (&'p [RationClaim], Source),
 }
 
 pub(crate) trait TrackSource<'p>: Sized {
@@ -193,6 +195,18 @@ impl<'p> TestSettings<'p> {
     /// Returns the run-time wrapper script for this test.
     pub fn run_wrapper(&self) -> Option<&'p WrapperScriptConfig> {
         self.run_wrapper.map(|(script, _)| script)
+    }
+
+    /// Returns the cost rationd assumes for this test while it has no history
+    /// (fork-only).
+    pub fn ration_cost(&self) -> Option<&'p RationCostConfig> {
+        self.ration_cost.map(|(cost, _)| cost)
+    }
+
+    /// Returns the named resources this test holds in rationd while it runs
+    /// (fork-only).
+    pub fn ration_claims(&self) -> &'p [RationClaim] {
+        self.ration_claims.0
     }
 
     /// Returns extra arguments to pass at runtime for this test.
@@ -283,6 +297,8 @@ impl<'p, Source: Copy> TestSettings<'p, Source> {
         let mut junit_store_failure_output = None;
         let mut junit_report_skipped = None;
         let mut junit_flaky_fail_status = None;
+        let mut ration_cost = None;
+        let mut ration_claims = None;
 
         for override_ in &profile.compiled_data.overrides {
             if !override_.matches_test_query(query, &ecx) {
@@ -365,6 +381,16 @@ impl<'p, Source: Copy> TestSettings<'p, Source> {
             {
                 junit_flaky_fail_status = Some(Source::track_override(s, override_));
             }
+            if ration_cost.is_none()
+                && let Some(cost) = &override_.data.ration_cost
+            {
+                ration_cost = Some(Source::track_override(cost, override_));
+            }
+            if ration_claims.is_none()
+                && let Some(claims) = override_.data.ration_claims.as_deref()
+            {
+                ration_claims = Some(Source::track_override(claims, override_));
+            }
         }
 
         for override_ in &profile.compiled_data.scripts {
@@ -421,7 +447,12 @@ impl<'p, Source: Copy> TestSettings<'p, Source> {
             )
         });
 
+        let ration_claims =
+            ration_claims.unwrap_or_else(|| Source::track_default(&[] as &[RationClaim]));
+
         TestSettings {
+            ration_cost,
+            ration_claims,
             threads_required,
             run_extra_args,
             run_wrapper,
@@ -792,6 +823,8 @@ pub(in crate::config) struct ProfileOverrideData {
     success_output: Option<TestOutputDisplay>,
     failure_output: Option<TestOutputDisplay>,
     junit: DeserializedJunitOutput,
+    ration_cost: Option<RationCostConfig>,
+    ration_claims: Option<Vec<RationClaim>>,
 }
 
 impl CompiledOverride<PreBuildPlatform> {
@@ -885,6 +918,8 @@ impl CompiledOverride<PreBuildPlatform> {
                         success_output: source.success_output,
                         failure_output: source.failure_output,
                         junit: source.junit,
+                        ration_cost: source.ration_cost.clone(),
+                        ration_claims: source.ration_claims.clone(),
                     },
                 })
             }
@@ -1095,6 +1130,14 @@ pub(in crate::config) struct DeserializedOverride {
     /// Benchmark-specific overrides for matching tests.
     #[serde(default)]
     bench: DeserializedOverrideBench,
+    /// The cost rationd assumes for matching tests while they have no
+    /// history (fork-only).
+    #[serde(default)]
+    ration_cost: Option<RationCostConfig>,
+    /// Named resources matching tests hold in rationd while they run, such as
+    /// test accounts (fork-only).
+    #[serde(default)]
+    ration_claims: Option<Vec<RationClaim>>,
 }
 
 #[derive(Copy, Clone, Debug, Default, Deserialize)]
@@ -1227,6 +1270,112 @@ mod tests {
     use test_case::test_case;
 
     /// Basic test to ensure overrides work. Add new override parameters to this test.
+    #[test]
+    fn test_ration_settings() {
+        let config_contents = indoc! {r#"
+            [[profile.default.overrides]]
+            filter = "test(test)"
+            threads-required = 2
+            ration-cost = { gpu = 0.34, mem = "4GiB" }
+            ration-claims = ["grid:aditi-avatars"]
+
+            [[profile.default.overrides]]
+            filter = "all()"
+            ration-claims = ["grid:other", "checkout:read"]
+
+            [profile.ci]
+            ration-test-threads = 6
+
+            [test-groups.e2e]
+            max-threads = 3
+            ration-managed = true
+
+            [test-groups.gpu]
+            max-threads = 1
+        "#};
+
+        let workspace_dir = tempdir().unwrap();
+        let graph = temp_workspace(&workspace_dir, config_contents);
+        let package_id = graph.workspace().iter().next().unwrap().id();
+        let pcx = ParseContext::new(&graph);
+        let config = NextestConfig::from_sources(
+            graph.workspace().root(),
+            &pcx,
+            None,
+            &[][..],
+            &Default::default(),
+        )
+        .expect("config is valid");
+        let profile = config
+            .profile("default")
+            .expect("valid profile name")
+            .apply_build_platforms(&build_platforms());
+
+        let binary = binary_query(&graph, package_id, "lib", "my-binary", BuildPlatform::Host);
+        let settings_for = |name: &str| {
+            let test_name = TestCaseName::new(name);
+            let query = TestQuery {
+                binary_query: binary.to_query(),
+                test_name: &test_name,
+            };
+            let settings = profile.settings_for(NextestRunMode::Test, &query);
+            (
+                settings.ration_cost().cloned(),
+                settings
+                    .ration_claims()
+                    .iter()
+                    .map(|claim| claim.to_string())
+                    .collect::<Vec<_>>(),
+                settings.threads_required(),
+            )
+        };
+
+        let (cost, claims, threads_required) = settings_for("test");
+        let cost = cost.expect("the first override sets a cost");
+        assert_eq!(
+            cost.to_cost(threads_required.compute(8)),
+            crate::ration::RationCost {
+                cpu: 2.0,
+                mem: 4 << 30,
+                gpu: 0.34,
+                vram: 0,
+            },
+            "the CPU defaults to threads-required"
+        );
+        assert_eq!(
+            claims,
+            ["grid:aditi-avatars"],
+            "the first matching override wins"
+        );
+
+        let (cost, claims, _) = settings_for("other");
+        assert_eq!(cost, None, "no cost without a matching override");
+        assert_eq!(claims, ["grid:other", "checkout:read"]);
+
+        let groups = profile.test_group_config();
+        let managed = |name: &str| {
+            groups
+                .iter()
+                .find(|(group, _)| group.as_str() == name)
+                .map(|(_, config)| config.ration_managed)
+        };
+        assert_eq!(managed("e2e"), Some(true));
+        assert_eq!(managed("gpu"), Some(false), "not managed unless marked");
+
+        assert_eq!(
+            profile.ration_test_threads(),
+            crate::config::elements::TestThreads::NumCpus
+        );
+        let ci = config
+            .profile("ci")
+            .expect("valid profile name")
+            .apply_build_platforms(&build_platforms());
+        assert_eq!(
+            ci.ration_test_threads(),
+            crate::config::elements::TestThreads::Count(6)
+        );
+    }
+
     #[test]
     fn test_overrides_basic() {
         let config_contents = indoc! {r#"
