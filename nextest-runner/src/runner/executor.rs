@@ -27,7 +27,9 @@ use crate::{
     double_spawn::DoubleSpawnInfo,
     errors::{ChildError, ChildFdError, ChildStartError, ErrorList},
     list::{TestExecuteContext, TestInstance, TestInstanceWithSettings, TestList},
-    ration::{self, AdmissionRequest, RationClient, RationGrant, RationOutcome, RationUsage},
+    ration::{
+        self, AdmissionRequest, Measurement, RationClient, RationGrant, RationOutcome, RationUsage,
+    },
     reporter::events::{
         ExecutionResult, ExecutionResultDescription, FailureStatus, InfoResponse, RetryData,
         SetupScriptInfoResponse, StressIndex, TestInfoResponse, TestSlotAssignment, UnitKind,
@@ -43,6 +45,8 @@ use crate::{
     test_output::{CaptureStrategy, ChildExecutionOutput, ChildOutput, ChildSplitOutput},
     time::{PausableSleep, StopwatchStart},
 };
+use camino::Utf8PathBuf;
+use camino_tempfile::Utf8TempDir;
 use future_queue::FutureQueueContext;
 use nextest_metadata::FilterMatch;
 use quick_junit::ReportUuid;
@@ -52,7 +56,10 @@ use std::{
     num::NonZeroUsize,
     pin::Pin,
     process::{ExitStatus, Stdio},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -84,6 +91,11 @@ pub(super) struct ExecutorContext<'a> {
     ration: Option<RationClient>,
     // Becomes true once the run is cancelled.
     cancelled: watch::Receiver<bool>,
+    // Where the double-spawn children write their measurements of the tests,
+    // while rationd admits them.
+    measure_dir: Option<Utf8TempDir>,
+    // Numbers the measurement files.
+    measure_count: AtomicU64,
 }
 
 impl<'a> ExecutorContext<'a> {
@@ -103,6 +115,20 @@ impl<'a> ExecutorContext<'a> {
         ration: Option<RationClient>,
         cancelled: watch::Receiver<bool>,
     ) -> Self {
+        // Measuring needs the double-spawn child, which runs the test as its
+        // child instead of executing it.
+        let measure_dir = ration
+            .as_ref()
+            .filter(|_| double_spawn.current_exe().is_some())
+            .and_then(|_| {
+                camino_tempfile::Builder::new()
+                    .prefix("nextest-ration-")
+                    .tempdir()
+                    .inspect_err(|error| {
+                        debug!("not measuring tests: creating a temporary directory: {error}")
+                    })
+                    .ok()
+            });
         Self {
             run_id,
             profile,
@@ -117,6 +143,8 @@ impl<'a> ExecutorContext<'a> {
             version_env_vars,
             ration,
             cancelled,
+            measure_dir,
+            measure_count: AtomicU64::new(0),
         }
     }
 
@@ -339,11 +367,21 @@ impl<'a> ExecutorContext<'a> {
                 delay_before_start: delay,
             };
 
+            let measure_path = grant.as_ref().and_then(|_| self.measure_path());
             let run_status = self
-                .run_test(packet.clone(), grant.as_ref(), &resp_tx, &mut req_rx)
+                .run_test(
+                    packet.clone(),
+                    grant.as_ref(),
+                    measure_path.as_ref(),
+                    &resp_tx,
+                    &mut req_rx,
+                )
                 .await;
+            let measurement = measure_path
+                .as_ref()
+                .and_then(|path| Measurement::take(path.as_std_path()));
             if let Some(grant) = &grant
-                && let Some(usage) = attempt_usage(&run_status)
+                && let Some(usage) = attempt_usage(&run_status, measurement)
             {
                 grant.report(usage);
             }
@@ -410,6 +448,14 @@ impl<'a> ExecutorContext<'a> {
     // ---
     // Helper methods
     // ---
+
+    /// Returns a new file for the double-spawn child to write the measurement
+    /// of a test attempt to, if measuring.
+    fn measure_path(&self) -> Option<Utf8PathBuf> {
+        let dir = self.measure_dir.as_ref()?;
+        let number = self.measure_count.fetch_add(1, Ordering::Relaxed);
+        Some(dir.path().join(format!("{number}.json")))
+    }
 
     /// Waits until rationd admits a test, if rationd is in use.
     async fn wait_for_admission(&self, test_instance: &TestInstance<'a>) -> Admission {
@@ -760,13 +806,21 @@ impl<'a> ExecutorContext<'a> {
         &self,
         test: TestPacket<'a>,
         grant: Option<&RationGrant>,
+        measure_path: Option<&Utf8PathBuf>,
         resp_tx: &UnboundedSender<ExecutorEvent<'a>>,
         req_rx: &mut UnboundedReceiver<RunUnitRequest<'a>>,
     ) -> InternalExecuteStatus<'a> {
         let mut stopwatch = crate::time::stopwatch();
 
         match self
-            .run_test_inner(test.clone(), grant, &mut stopwatch, resp_tx, req_rx)
+            .run_test_inner(
+                test.clone(),
+                grant,
+                measure_path,
+                &mut stopwatch,
+                resp_tx,
+                req_rx,
+            )
             .await
         {
             Ok(run_status) => run_status,
@@ -784,6 +838,7 @@ impl<'a> ExecutorContext<'a> {
         &self,
         test: TestPacket<'a>,
         grant: Option<&RationGrant>,
+        measure_path: Option<&Utf8PathBuf>,
         stopwatch: &mut StopwatchStart,
         resp_tx: &UnboundedSender<ExecutorEvent<'a>>,
         req_rx: &mut UnboundedReceiver<RunUnitRequest<'a>>,
@@ -871,6 +926,11 @@ impl<'a> ExecutorContext<'a> {
             // Work the test asks rationd for is then nested in the test's
             // grant.
             command_mut.env(ration::CONTEXT_ENV, grant.context());
+        }
+        if let Some(path) = measure_path {
+            // Read by the double-spawn child, which removes it before
+            // spawning the test.
+            command_mut.env(ration::MEASURE_ENV, path);
         }
 
         test.setup_script_data.apply(
@@ -1530,7 +1590,10 @@ enum Admission {
 
 /// What a test attempt used, for rationd's history. `None` for an attempt
 /// that didn't run.
-fn attempt_usage(status: &InternalExecuteStatus<'_>) -> Option<RationUsage> {
+fn attempt_usage(
+    status: &InternalExecuteStatus<'_>,
+    measurement: Option<Measurement>,
+) -> Option<RationUsage> {
     let outcome = match status.result {
         ExecutionResult::ExecFail => return None,
         ExecutionResult::Fail {
@@ -1541,10 +1604,17 @@ fn attempt_usage(status: &InternalExecuteStatus<'_>) -> Option<RationUsage> {
         result if result.is_success() => RationOutcome::Success,
         _ => RationOutcome::Failure,
     };
+    let measurement = measurement.unwrap_or_default();
     Some(RationUsage {
         duration_ms: ration::duration_ms(status.stopwatch_end.active),
+        cpu_us: measurement.cpu_us,
+        peak_anon: measurement.peak_anon,
+        peak_vram: measurement.peak_vram,
+        gpu_ns: measurement.gpu_ns,
+        io_read_bytes: measurement.io_read_bytes,
+        io_write_bytes: measurement.io_write_bytes,
+        queued_ms: None,
         outcome: Some(outcome),
-        ..RationUsage::default()
     })
 }
 

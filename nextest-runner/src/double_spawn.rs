@@ -98,6 +98,27 @@ pub fn double_spawn_child_init() {
     imp::double_spawn_child_init()
 }
 
+/// Returns where the double-spawn child writes its measurement of the test,
+/// if nextest asked for one.
+///
+/// This is a fork-only feature: while rationd admits the tests, nextest asks
+/// the double-spawn child to run the test as a child instead of executing it,
+/// so that it can measure what the test's process tree uses.
+pub fn measurement_path() -> Option<std::path::PathBuf> {
+    std::env::var_os(crate::ration::MEASURE_ENV)
+        .filter(|path| !path.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+/// Runs `command` as a child of the double-spawn process, writes what its
+/// process tree used to `result_path`, and exits the way the child did.
+///
+/// Only returns, with the error, if the child can't be spawned.
+#[cfg(unix)]
+pub fn run_measured(command: std::process::Command, result_path: &Path) -> std::io::Error {
+    crate::ration::run_measured(command, result_path)
+}
+
 #[cfg(unix)]
 mod imp {
     use super::*;

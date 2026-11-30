@@ -4,7 +4,7 @@
 use crate::{ExpectedError, Result, output::OutputContext};
 use camino::Utf8PathBuf;
 use clap::Args;
-use nextest_runner::double_spawn::double_spawn_child_init;
+use nextest_runner::double_spawn::{double_spawn_child_init, measurement_path, run_measured};
 use std::os::unix::process::CommandExt;
 
 #[derive(Debug, Args)]
@@ -27,8 +27,21 @@ impl DoubleSpawnOpts {
             }
         })?;
         let mut command = std::process::Command::new(&self.program);
+        command.args(&args);
+        // While rationd admits the tests (fork-only), run the test as a
+        // child to measure it. This only returns if it can't be spawned.
+        if let Some(result_path) = measurement_path() {
+            let err = run_measured(command, &result_path);
+            let mut command = std::process::Command::new(&self.program);
+            command.args(args);
+            return Err(ExpectedError::DoubleSpawnExecError {
+                command: Box::new(command),
+                current_dir: std::env::current_dir(),
+                err,
+            });
+        }
         // Note: exec only returns an error -- in the success case it never returns.
-        let err = command.args(args).exec();
+        let err = command.exec();
         Err(ExpectedError::DoubleSpawnExecError {
             command: Box::new(command),
             current_dir: std::env::current_dir(),

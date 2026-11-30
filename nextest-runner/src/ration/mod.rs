@@ -16,5 +16,9 @@
 //! admission after one warning.
 
 mod imp;
+mod measure;
 
 pub(crate) use imp::*;
+#[cfg(unix)]
+pub(crate) use measure::run_measured;
+pub(crate) use measure::{MEASURE_ENV, Measurement};
