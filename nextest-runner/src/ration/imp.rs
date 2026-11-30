@@ -139,6 +139,11 @@ pub(crate) struct RationUsage {
     /// Bytes written to storage.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) io_write_bytes: Option<u64>,
+    /// The device (`major:minor`) of the file system most of the I/O goes to,
+    /// which rationd maps to one of its I/O device groups. The byte counts
+    /// alone don't say which disk they went to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) io_device: Option<String>,
     /// The time spent waiting for admission.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) queued_ms: Option<u64>,
@@ -377,6 +382,24 @@ impl Drop for RationGrant {
 /// Converts a duration to whole milliseconds, saturating.
 pub(crate) fn duration_ms(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Returns the device number (`major:minor`) of the file system `path` is on.
+///
+/// A device number rather than the path itself, since rationd runs as its own
+/// user and might not be able to look into home directories.
+#[cfg(target_os = "linux")]
+pub(crate) fn device_number(path: &Utf8Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let device = std::fs::metadata(path).ok()?.dev();
+    Some(format!("{}:{}", libc::major(device), libc::minor(device)))
+}
+
+/// Device numbers are only known to rationd on Linux.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn device_number(_path: &Utf8Path) -> Option<String> {
+    None
 }
 
 /// Returns the repository part of the history keys: the absolute git common
@@ -905,6 +928,8 @@ mod tests {
             assert_eq!(report["grant"], 7);
             assert_eq!(report["usage"]["duration_ms"], 1200);
             assert_eq!(report["usage"]["cpu_us"], 900_000);
+            assert_eq!(report["usage"]["io_read_bytes"], 4096);
+            assert_eq!(report["usage"]["io_device"], "252:2");
             assert_eq!(report["usage"]["outcome"], "success");
             assert!(report["usage"]["queued_ms"].is_u64(), "queued time added");
             server.send(json!({ "type": "ok" })).await;
@@ -935,6 +960,8 @@ mod tests {
         grant.report(RationUsage {
             duration_ms: 1200,
             cpu_us: Some(900_000),
+            io_read_bytes: Some(4096),
+            io_device: Some("252:2".to_owned()),
             outcome: Some(RationOutcome::Success),
             ..RationUsage::default()
         });
@@ -1045,6 +1072,20 @@ mod tests {
             .expect("connected");
         drop(client);
         server.await.expect("server checks passed");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn device_numbers_match_stat() {
+        let dir = Utf8TempDir::with_prefix("nextest-ration-").expect("temporary directory");
+        let output = std::process::Command::new("stat")
+            .args(["-c", "%Hd:%Ld"])
+            .arg(dir.path())
+            .output()
+            .expect("stat ran");
+        let expected = String::from_utf8(output.stdout).expect("valid UTF-8");
+        assert_eq!(device_number(dir.path()).as_deref(), Some(expected.trim()));
+        assert_eq!(device_number(&dir.path().join("missing")), None);
     }
 
     #[test]

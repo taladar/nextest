@@ -96,6 +96,8 @@ pub(super) struct ExecutorContext<'a> {
     measure_dir: Option<Utf8TempDir>,
     // Numbers the measurement files.
     measure_count: AtomicU64,
+    // The device of the target directory, where most of the tests' I/O goes.
+    io_device: Option<String>,
 }
 
 impl<'a> ExecutorContext<'a> {
@@ -129,6 +131,9 @@ impl<'a> ExecutorContext<'a> {
                     })
                     .ok()
             });
+        let io_device = measure_dir
+            .as_ref()
+            .and_then(|_| ration::device_number(test_list.target_directory()));
         Self {
             run_id,
             profile,
@@ -145,6 +150,7 @@ impl<'a> ExecutorContext<'a> {
             cancelled,
             measure_dir,
             measure_count: AtomicU64::new(0),
+            io_device,
         }
     }
 
@@ -381,7 +387,8 @@ impl<'a> ExecutorContext<'a> {
                 .as_ref()
                 .and_then(|path| Measurement::take(path.as_std_path()));
             if let Some(grant) = &grant
-                && let Some(usage) = attempt_usage(&run_status, measurement)
+                && let Some(usage) =
+                    attempt_usage(&run_status, measurement, self.io_device.as_deref())
             {
                 grant.report(usage);
             }
@@ -1603,6 +1610,7 @@ enum Admission {
 fn attempt_usage(
     status: &InternalExecuteStatus<'_>,
     measurement: Option<Measurement>,
+    io_device: Option<&str>,
 ) -> Option<RationUsage> {
     let outcome = match status.result {
         ExecutionResult::ExecFail => return None,
@@ -1623,6 +1631,11 @@ fn attempt_usage(
         gpu_ns: measurement.gpu_ns,
         io_read_bytes: measurement.io_read_bytes,
         io_write_bytes: measurement.io_write_bytes,
+        io_device: measurement
+            .io_read_bytes
+            .or(measurement.io_write_bytes)
+            .and(io_device)
+            .map(str::to_owned),
         queued_ms: None,
         outcome: Some(outcome),
     })

@@ -727,6 +727,11 @@ impl<'g> TestList<'g> {
         TestPriorityQueue::new(self, profile)
     }
 
+    /// Returns the target directory, remapped if tests run from an archive.
+    pub(crate) fn target_directory(&self) -> &Utf8Path {
+        &self.rust_build_meta.target_directory
+    }
+
     /// Outputs this list as a string with the given format.
     pub fn to_string(&self, output_format: OutputFormat) -> Result<String, WriteTestListError> {
         let mut s = String::with_capacity(1024);
