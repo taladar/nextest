@@ -14,7 +14,8 @@ use crate::{
         TestRunnerBuildError, TestRunnerExecuteErrors, TracerCommandParseError,
     },
     input::{InputHandler, InputHandlerKind, InputHandlerStatus},
-    list::{OwnedTestInstanceId, TestInstanceWithSettings, TestList},
+    list::{OwnedTestInstanceId, TestInstanceId, TestInstanceWithSettings, TestList},
+    ration::RationClient,
     reporter::events::{ReporterEvent, RunOutcome, StressIndex},
     runner::ExecutorEvent,
     signal::{SignalHandler, SignalHandlerKind},
@@ -29,8 +30,14 @@ use nextest_metadata::FilterMatch;
 use quick_junit::ReportUuid;
 use semver::Version;
 use std::{
-    collections::BTreeSet, convert::Infallible, fmt, num::NonZero, pin::Pin, str::FromStr,
-    sync::Arc, time::Duration,
+    collections::{BTreeSet, HashMap},
+    convert::Infallible,
+    fmt,
+    num::NonZero,
+    pin::Pin,
+    str::FromStr,
+    sync::Arc,
+    time::Duration,
 };
 use tokio::{
     runtime::Runtime,
@@ -603,6 +610,19 @@ impl<'a> TestRunnerInner<'a> {
             self.expected_outstanding.clone(),
         );
 
+        // Admission by rationd (fork-only). Not under a debugger or tracer,
+        // which run a single test interactively.
+        let ration = match self.interceptor {
+            Interceptor::None => self
+                .runtime
+                .block_on(RationClient::connect(self.test_list.workspace_root())),
+            Interceptor::Debugger(_) | Interceptor::Tracer(_) => None,
+        };
+        let durations = ration
+            .as_ref()
+            .map(|ration| self.projected_durations(ration))
+            .unwrap_or_default();
+
         let executor_cx = ExecutorContext::new(
             self.run_id,
             self.profile,
@@ -615,6 +635,8 @@ impl<'a> TestRunnerInner<'a> {
             self.force_flaky_result,
             self.interceptor.clone(),
             self.version_env_vars.clone(),
+            ration,
+            dispatcher_cx.cancel_receiver(),
         );
 
         // Send the initial event.
@@ -633,6 +655,7 @@ impl<'a> TestRunnerInner<'a> {
 
                 self.do_run(
                     dispatcher_cx.stress_index(),
+                    &durations,
                     &mut dispatcher_cx,
                     &executor_cx,
                     signal_handler,
@@ -651,6 +674,7 @@ impl<'a> TestRunnerInner<'a> {
         } else {
             self.do_run(
                 None,
+                &durations,
                 &mut dispatcher_cx,
                 &executor_cx,
                 signal_handler,
@@ -662,9 +686,32 @@ impl<'a> TestRunnerInner<'a> {
         Ok(dispatcher_cx.run_finished())
     }
 
+    /// Asks rationd for the projected duration of every test that will run,
+    /// for running the longest tests first. Empty if rationd doesn't answer.
+    fn projected_durations(
+        &self,
+        ration: &RationClient,
+    ) -> HashMap<TestInstanceId<'a>, Option<Duration>> {
+        let tests: Vec<_> = self
+            .test_list
+            .iter_tests()
+            .filter(|test| matches!(test.test_info.filter_match, FilterMatch::Matches))
+            .collect();
+        let keys = tests
+            .iter()
+            .map(|test| ration.key(test.suite_info.binary_id.as_str(), test.name.as_str()))
+            .collect();
+        match self.runtime.block_on(ration.plan(keys)) {
+            Some(durations) => tests.iter().map(|test| test.id()).zip(durations).collect(),
+            None => HashMap::new(),
+        }
+    }
+
+    #[expect(clippy::too_many_arguments)]
     fn do_run<F>(
         &self,
         stress_index: Option<StressIndex>,
+        durations: &HashMap<TestInstanceId<'a>, Option<Duration>>,
         dispatcher_cx: &mut DispatcherContext<'a, F>,
         executor_cx: &ExecutorContext<'a>,
         signal_handler: &mut SignalHandler,
@@ -715,7 +762,19 @@ impl<'a> TestRunnerInner<'a> {
 
             let filter_resp_tx = resp_tx.clone();
 
-            let tests = self.test_list.to_priority_queue(self.profile);
+            let mut tests = self.test_list.to_priority_queue(self.profile);
+            if !durations.is_empty() {
+                // With rationd, run the longest tests first, so that the run
+                // doesn't end waiting for one long test started late. Tests
+                // without any history count as the longest, since they may be.
+                tests = tests.longest_first(|test| {
+                    durations
+                        .get(&test.id())
+                        .copied()
+                        .flatten()
+                        .unwrap_or(Duration::MAX)
+                });
+            }
             let run_tests_fut = futures::stream::iter(tests)
                 .filter_map(move |test| {
                     // Filter tests before assigning a FutureQueueContext to

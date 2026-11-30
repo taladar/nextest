@@ -38,7 +38,7 @@ use std::{collections::BTreeSet, env, mem, pin::Pin, time::Duration};
 use tokio::{
     sync::{
         mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
-        oneshot,
+        oneshot, watch,
     },
     time::MissedTickBehavior,
 };
@@ -65,6 +65,10 @@ pub(super) struct DispatcherContext<'a, F> {
     stress_cx: DispatcherStressContext,
     tick_interval: Duration,
     rerun_cx: DispatcherRerunContext,
+    /// Becomes true once the run is cancelled. Tests waiting for admission
+    /// by rationd (fork-only) haven't been started yet, so the dispatcher
+    /// can't reach them through a request channel; they watch this instead.
+    cancelled: watch::Sender<bool>,
     #[cfg(test)]
     disable_signal_3_times_panic: bool,
 }
@@ -108,9 +112,15 @@ where
             stress_cx: DispatcherStressContext::new(stress_condition),
             tick_interval: Duration::from_millis(tick_interval_ms),
             rerun_cx: DispatcherRerunContext::new(expected_outstanding),
+            cancelled: watch::Sender::new(false),
             #[cfg(test)]
             disable_signal_3_times_panic: false,
         }
+    }
+
+    /// Returns a receiver that becomes true once the run is cancelled.
+    pub(super) fn cancel_receiver(&self) -> watch::Receiver<bool> {
+        self.cancelled.subscribe()
     }
 
     /// Runs the dispatcher to completion, until `resp_rx` is closed.
@@ -1109,6 +1119,7 @@ where
             // Forcibly kill child processes in the case of a second shutdown
             // signal.
             self.run_stats.cancel_reason = Some(CancelReason::SecondSignal);
+            self.cancelled.send_replace(true);
             self.basic_callback(TestEventKind::RunBeginKill {
                 setup_scripts_running: self.setup_scripts_running(),
                 current_stats: self.run_stats,
@@ -1117,6 +1128,7 @@ where
             HandleEventResponse::Cancel(event)
         } else if self.run_stats.cancel_reason < Some(reason) {
             self.run_stats.cancel_reason = Some(reason);
+            self.cancelled.send_replace(true);
             self.basic_callback(TestEventKind::RunBeginCancel {
                 setup_scripts_running: self.setup_scripts_running(),
                 current_stats: self.run_stats,

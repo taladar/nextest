@@ -136,4 +136,10 @@ unsafe fn sanitize_env() {
     // some config tests pass in --user-config-file, which overrides this
     // environment variable.)
     std::env::set_var("NEXTEST_USER_CONFIG_FILE", "none");
+
+    // Keep a rationd on the machine (fork-only) out of the inner runs, which
+    // would otherwise be admitted, ordered, and recorded by it. Also drop an
+    // enclosing grant's context token, so that nothing nests under it.
+    std::env::set_var("NEXTEST_RATION", "0");
+    std::env::remove_var("RATION_CONTEXT");
 }

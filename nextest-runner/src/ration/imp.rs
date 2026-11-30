@@ -1,0 +1,1089 @@
+// Copyright (c) The nextest Contributors
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! The client side of rationd's socket protocol, as far as nextest needs it.
+//!
+//! The protocol is newline-delimited JSON over a Unix socket. This module
+//! speaks the small part of it nextest uses, written here rather than taken
+//! from rationd's crates, so nextest keeps no dependency on them. The
+//! handshake checks the protocol version, and any other version means "no
+//! rationd".
+//!
+//! One task owns the connection (see [`run_connection`]). Test tasks talk to
+//! it through [`RationClient`] and [`RationGrant`], which send commands over
+//! a channel: an acquire carries its own channel for the replies to it, so
+//! any number of tests can wait on one connection at the same time.
+
+use camino::Utf8Path;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::{mpsc, oneshot};
+use tracing::{debug, warn};
+
+/// The protocol version this module speaks.
+const PROTOCOL_VERSION: u32 = 1;
+
+/// Where rationd listens unless `RATION_SOCKET` says otherwise.
+const DEFAULT_SOCKET: &str = "/run/rationd/rationd.sock";
+
+/// The environment variable naming another socket.
+const SOCKET_ENV: &str = "RATION_SOCKET";
+
+/// The environment variable carrying a grant's context token.
+///
+/// `ration run` and other clients set it for their children. Grants asked for
+/// under it are children of that grant and borrow its reservation first.
+/// Nextest reads it to nest under an enclosing grant (for example the one a
+/// pre-commit hook holds for the whole test run), and sets it for each test
+/// to the test's own grant.
+pub(crate) const CONTEXT_ENV: &str = "RATION_CONTEXT";
+
+/// The environment variable that turns admission off when set to `0`,
+/// `false`, or `off`.
+const DISABLE_ENV: &str = "NEXTEST_RATION";
+
+/// The client name sent in the handshake, shown in `ration status`.
+const CLIENT_NAME: &str = "cargo-nextest";
+
+/// How long the connection and the handshake may take.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a `plan` reply may take. rationd looks up the history of every
+/// key, which takes a while for thousands of tests.
+const PLAN_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long an acquire may go without any message from rationd before the
+/// test stops waiting and runs anyway. rationd repeats its `queued` message
+/// every few seconds while a request waits.
+const QUEUE_SILENCE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// A history key: the repository, the test binary, and the test.
+///
+/// This matches the keys `ration history import-junit` produces from nextest's
+/// JUnit reports, so imported durations and measured runs share a history.
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize)]
+pub(crate) struct RationKey {
+    /// The absolute git common dir of the workspace, shared by all worktrees
+    /// of a repository, or the workspace root outside of git.
+    pub(crate) repo: Arc<str>,
+    /// The test binary ID.
+    pub(crate) binary: String,
+    /// The test name.
+    pub(crate) test: String,
+}
+
+/// The cost of a grant in each budget dimension.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub(crate) struct RationCost {
+    /// CPU cores.
+    pub(crate) cpu: f64,
+    /// Bytes of anonymous memory.
+    pub(crate) mem: u64,
+    /// The share of the GPU, from 0 to 1.
+    pub(crate) gpu: f64,
+    /// Bytes of GPU memory.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub(crate) vram: u64,
+}
+
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if passes a reference"
+)]
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+/// How a test attempt ended, as rationd records it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RationOutcome {
+    /// The attempt passed.
+    Success,
+    /// The attempt failed.
+    Failure,
+    /// The attempt was terminated for taking too long.
+    Timeout,
+    /// The attempt was killed by a signal.
+    Signal,
+}
+
+/// What a test attempt used, reported to rationd for its history.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub(crate) struct RationUsage {
+    /// The wall-clock time of the attempt, without the time spent waiting for
+    /// admission.
+    pub(crate) duration_ms: u64,
+    /// CPU time, user plus system, of the whole process tree.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) cpu_us: Option<u64>,
+    /// The peak anonymous memory of the whole process tree.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) peak_anon: Option<u64>,
+    /// The peak GPU memory of the whole process tree.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) peak_vram: Option<u64>,
+    /// The GPU time of the whole process tree.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) gpu_ns: Option<u64>,
+    /// Bytes read from storage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) io_read_bytes: Option<u64>,
+    /// Bytes written to storage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) io_write_bytes: Option<u64>,
+    /// The time spent waiting for admission.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) queued_ms: Option<u64>,
+    /// How the attempt ended.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) outcome: Option<RationOutcome>,
+}
+
+/// What a test asks rationd for.
+#[derive(Clone, Debug)]
+pub(crate) struct AdmissionRequest {
+    /// The history key. Without an explicit cost, rationd projects the cost
+    /// from this key's history, then from its binary's history.
+    pub(crate) key: RationKey,
+    /// A short description for `ration status`.
+    pub(crate) label: String,
+    /// Named resources to hold while the test runs, in rationd's claim
+    /// syntax (`name`, `name:N`, or `name:read`).
+    pub(crate) claims: Vec<String>,
+    /// The cost to use while the key has no history yet.
+    pub(crate) default_cost: Option<RationCost>,
+}
+
+/// A connection to rationd, shared by all tests of a run.
+///
+/// Cloning is cheap, and clones share the connection.
+#[derive(Clone, Debug)]
+pub(crate) struct RationClient {
+    commands: mpsc::UnboundedSender<Command>,
+    repo: Arc<str>,
+    context: Option<Arc<str>>,
+    gave_up: Arc<AtomicBool>,
+}
+
+impl RationClient {
+    /// Connects to rationd for the workspace at `workspace_root`.
+    ///
+    /// Returns `None` when rationd isn't there, when it speaks another
+    /// protocol version, when `NEXTEST_RATION` turns admission off, or on
+    /// platforms without Unix sockets. Each case is logged at debug level
+    /// only. Must be called within a Tokio runtime, which then runs the
+    /// connection.
+    pub(crate) async fn connect(workspace_root: &Utf8Path) -> Option<Self> {
+        if let Ok(value) = std::env::var(DISABLE_ENV)
+            && matches!(value.trim(), "0" | "false" | "off")
+        {
+            debug!("rationd admission disabled by {DISABLE_ENV}={value}");
+            return None;
+        }
+        let socket = std::env::var_os(SOCKET_ENV)
+            .filter(|path| !path.is_empty())
+            .map_or_else(
+                || std::path::PathBuf::from(DEFAULT_SOCKET),
+                std::path::PathBuf::from,
+            );
+        let context = std::env::var(CONTEXT_ENV)
+            .ok()
+            .filter(|token| !token.is_empty());
+        let repo = repository_key(workspace_root).await;
+        Self::connect_at(&socket, repo, context).await
+    }
+
+    /// Connects to rationd at `socket`, with an explicit repository and
+    /// enclosing context.
+    pub(crate) async fn connect_at(
+        socket: &std::path::Path,
+        repo: String,
+        context: Option<String>,
+    ) -> Option<Self> {
+        let stream = match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(socket)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => {
+                debug!(
+                    "running tests without rationd admission: {}: {error}",
+                    socket.display()
+                );
+                return None;
+            }
+            Err(_elapsed) => {
+                debug!(
+                    "running tests without rationd admission: {}: no handshake reply",
+                    socket.display()
+                );
+                return None;
+            }
+        };
+        debug!("rationd admits the tests ({})", socket.display());
+        let (commands, receiver) = mpsc::unbounded_channel();
+        tokio::spawn(run_connection(stream, receiver));
+        Some(Self {
+            commands,
+            repo: repo.into(),
+            context: context.map(Into::into),
+            gave_up: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    /// Returns the history key of a test.
+    pub(crate) fn key(&self, binary: &str, test: &str) -> RationKey {
+        RationKey {
+            repo: self.repo.clone(),
+            binary: binary.to_owned(),
+            test: test.to_owned(),
+        }
+    }
+
+    /// Asks for the projected duration of each key, in order.
+    ///
+    /// `None` for a key without any history, not even of its binary. Returns
+    /// `None` altogether if rationd doesn't answer.
+    pub(crate) async fn plan(&self, keys: Vec<RationKey>) -> Option<Vec<Option<Duration>>> {
+        let count = keys.len();
+        let (reply, response) = oneshot::channel();
+        self.commands.send(Command::Plan { keys, reply }).ok()?;
+        match tokio::time::timeout(PLAN_TIMEOUT, response).await {
+            Ok(Ok(Some(durations))) if durations.len() == count => Some(durations),
+            Ok(Ok(Some(durations))) => {
+                debug!(
+                    "rationd planned {} of {count} tests, not ordering by duration",
+                    durations.len()
+                );
+                None
+            }
+            Ok(Ok(None) | Err(_)) => {
+                debug!("rationd did not plan the tests, not ordering by duration");
+                None
+            }
+            Err(_elapsed) => {
+                debug!("rationd took too long to plan the tests, not ordering by duration");
+                None
+            }
+        }
+    }
+
+    /// Waits until rationd admits a test.
+    ///
+    /// `None` means "run it anyway": rationd refused the request (logged as a
+    /// warning), or it went away or stayed silent for too long (logged once
+    /// as a warning, after which the rest of the run goes without admission).
+    /// Dropping the returned future stops waiting; a grant that arrives
+    /// later is released at once.
+    pub(crate) async fn acquire(&self, request: AdmissionRequest) -> Option<RationGrant> {
+        if self.gave_up.load(Ordering::Relaxed) {
+            return None;
+        }
+        let label = request.label.clone();
+        let started = Instant::now();
+        let (events, mut receiver) = mpsc::unbounded_channel();
+        let command = Command::Acquire {
+            request,
+            context: self.context.clone(),
+            events,
+        };
+        if self.commands.send(command).is_err() {
+            self.give_up("the connection to rationd is closed");
+            return None;
+        }
+        loop {
+            match tokio::time::timeout(QUEUE_SILENCE_TIMEOUT, receiver.recv()).await {
+                Ok(Some(AcquireEvent::Queued { position, reason })) => {
+                    debug!("{label}: waiting for rationd (position {position}): {reason}");
+                }
+                Ok(Some(AcquireEvent::Granted { grant, context })) => {
+                    return Some(RationGrant {
+                        id: grant,
+                        context,
+                        queued: started.elapsed(),
+                        commands: self.commands.clone(),
+                    });
+                }
+                Ok(Some(AcquireEvent::Refused(message))) => {
+                    warn!("rationd refused to admit {label}, running it anyway: {message}");
+                    return None;
+                }
+                Ok(Some(AcquireEvent::Lost) | None) => {
+                    self.give_up("the connection to rationd was lost");
+                    return None;
+                }
+                Err(_elapsed) => {
+                    self.give_up(&format!(
+                        "rationd did not answer for {}s while {label} waited",
+                        QUEUE_SILENCE_TIMEOUT.as_secs()
+                    ));
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// Stops asking rationd for the rest of the run, warning once.
+    fn give_up(&self, why: &str) {
+        if !self.gave_up.swap(true, Ordering::Relaxed) {
+            warn!("{why}; running the remaining tests without rationd admission");
+        }
+    }
+}
+
+/// A grant held while a test runs.
+///
+/// Dropping it releases the grant.
+#[derive(Debug)]
+pub(crate) struct RationGrant {
+    id: u64,
+    context: String,
+    queued: Duration,
+    commands: mpsc::UnboundedSender<Command>,
+}
+
+impl RationGrant {
+    /// Returns the context token to pass to the test as `RATION_CONTEXT`.
+    pub(crate) fn context(&self) -> &str {
+        &self.context
+    }
+
+    /// Reports what one attempt of the test used. Each report is one run in
+    /// rationd's history.
+    pub(crate) fn report(&self, mut usage: RationUsage) {
+        usage.queued_ms.get_or_insert(duration_ms(self.queued));
+        // A failure to send means the connection is gone, which releases the
+        // grant and drops the report anyway.
+        _ = self.commands.send(Command::Report {
+            grant: self.id,
+            usage,
+        });
+    }
+}
+
+impl Drop for RationGrant {
+    fn drop(&mut self) {
+        // A failure to send means the connection is gone, which releases the
+        // grant anyway.
+        _ = self.commands.send(Command::Release { grant: self.id });
+    }
+}
+
+/// Converts a duration to whole milliseconds, saturating.
+pub(crate) fn duration_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Returns the repository part of the history keys: the absolute git common
+/// dir of the workspace, so that all worktrees of a repository share their
+/// history, or the workspace root outside of git.
+async fn repository_key(workspace_root: &Utf8Path) -> String {
+    let output = tokio::process::Command::new("git")
+        .arg("rev-parse")
+        .arg("--path-format=absolute")
+        .arg("--git-common-dir")
+        .current_dir(workspace_root)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .await;
+    match output {
+        Ok(output) if output.status.success() => match String::from_utf8(output.stdout) {
+            Ok(dir) if !dir.trim().is_empty() => dir.trim().to_owned(),
+            _ => workspace_root.to_string(),
+        },
+        _ => workspace_root.to_string(),
+    }
+}
+
+/// A command from a client handle to the connection task.
+#[derive(Debug)]
+enum Command {
+    Acquire {
+        request: AdmissionRequest,
+        context: Option<Arc<str>>,
+        events: mpsc::UnboundedSender<AcquireEvent>,
+    },
+    Plan {
+        keys: Vec<RationKey>,
+        reply: oneshot::Sender<Option<Vec<Option<Duration>>>>,
+    },
+    Report {
+        grant: u64,
+        usage: RationUsage,
+    },
+    Release {
+        grant: u64,
+    },
+}
+
+/// What the connection task tells a waiting acquire.
+#[derive(Debug)]
+enum AcquireEvent {
+    Queued { position: u32, reason: String },
+    Granted { grant: u64, context: String },
+    Refused(String),
+    Lost,
+}
+
+/// A message to rationd.
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WireRequest<'a> {
+    Hello {
+        version: u32,
+        client: &'a str,
+    },
+    Acquire {
+        req: u64,
+        key: &'a RationKey,
+        class: &'a str,
+        #[serde(skip_serializing_if = "<[String]>::is_empty")]
+        claims: &'a [String],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        context: Option<&'a str>,
+        label: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        default_cost: Option<&'a RationCost>,
+    },
+    Release {
+        grant: u64,
+    },
+    Report {
+        grant: u64,
+        usage: &'a RationUsage,
+    },
+    Plan {
+        keys: &'a [RationKey],
+    },
+}
+
+/// A message from rationd. Messages nextest has no use for are `Other`.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WireResponse {
+    Welcome {
+        version: u32,
+    },
+    Queued {
+        req: u64,
+        #[serde(default)]
+        position: u32,
+        #[serde(default)]
+        reason: String,
+    },
+    Granted {
+        req: u64,
+        grant: u64,
+        #[serde(default)]
+        context: String,
+    },
+    Projections {
+        projections: Vec<WireProjection>,
+    },
+    Error {
+        #[serde(default)]
+        req: Option<u64>,
+        #[serde(default)]
+        message: String,
+    },
+    #[serde(other)]
+    Other,
+}
+
+/// One projection in a `projections` reply.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct WireProjection {
+    duration_ms: Option<u64>,
+}
+
+#[cfg(unix)]
+type Stream = tokio::net::UnixStream;
+
+#[cfg(not(unix))]
+type Stream = std::convert::Infallible;
+
+/// Connects to `socket` and performs the handshake.
+#[cfg(unix)]
+async fn handshake(socket: &std::path::Path) -> std::io::Result<Stream> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let mut stream = tokio::net::UnixStream::connect(socket).await?;
+    let hello = WireRequest::Hello {
+        version: PROTOCOL_VERSION,
+        client: CLIENT_NAME,
+    };
+    stream.write_all(&encode(&hello)?).await?;
+    // Read the reply byte by byte up to the newline, so that nothing after it
+    // is buffered away from the connection task.
+    let mut line = Vec::new();
+    {
+        let mut reader = BufReader::with_capacity(1, &mut stream);
+        reader.read_until(b'\n', &mut line).await?;
+    }
+    match serde_json::from_slice::<WireResponse>(&line) {
+        Ok(WireResponse::Welcome { version }) if version == PROTOCOL_VERSION => Ok(stream),
+        Ok(WireResponse::Welcome { version }) => Err(std::io::Error::other(format!(
+            "rationd speaks protocol version {version}, nextest speaks {PROTOCOL_VERSION}"
+        ))),
+        Ok(other) => Err(std::io::Error::other(format!(
+            "unexpected handshake reply: {other:?}"
+        ))),
+        Err(error) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unreadable handshake reply: {error}"),
+        )),
+    }
+}
+
+#[cfg(not(unix))]
+async fn handshake(_socket: &std::path::Path) -> std::io::Result<Stream> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "rationd is only available on Unix",
+    ))
+}
+
+/// Encodes a message as one line.
+fn encode(message: &WireRequest<'_>) -> std::io::Result<Vec<u8>> {
+    let mut line = serde_json::to_vec(message).map_err(std::io::Error::other)?;
+    line.push(b'\n');
+    Ok(line)
+}
+
+/// The state of the connection task.
+#[derive(Debug, Default)]
+struct Connection {
+    next_req: u64,
+    /// The acquires waiting for a reply, by request ID.
+    waiting: HashMap<u64, mpsc::UnboundedSender<AcquireEvent>>,
+    /// The plans waiting for a reply, in the order they were sent. rationd
+    /// answers requests other than acquires in order.
+    plans: VecDeque<oneshot::Sender<Option<Vec<Option<Duration>>>>>,
+}
+
+impl Connection {
+    /// Turns a command into the line to send, registering what waits for a
+    /// reply.
+    fn encode_command(&mut self, command: Command) -> Option<Vec<u8>> {
+        let encoded = match &command {
+            Command::Acquire {
+                request, context, ..
+            } => {
+                self.next_req = self.next_req.wrapping_add(1);
+                encode(&WireRequest::Acquire {
+                    req: self.next_req,
+                    key: &request.key,
+                    class: "normal",
+                    claims: &request.claims,
+                    context: context.as_deref(),
+                    label: &request.label,
+                    default_cost: request.default_cost.as_ref(),
+                })
+            }
+            Command::Plan { keys, .. } => encode(&WireRequest::Plan { keys }),
+            Command::Report { grant, usage } => encode(&WireRequest::Report {
+                grant: *grant,
+                usage,
+            }),
+            Command::Release { grant } => encode(&WireRequest::Release { grant: *grant }),
+        };
+        let line = match encoded {
+            Ok(line) => line,
+            Err(error) => {
+                // Serializing these types can't fail in practice. If it ever
+                // does, the command's waiter gets the same answer as for a
+                // lost connection.
+                debug!("encoding a rationd request: {error}");
+                Self::reject(command);
+                return None;
+            }
+        };
+        match command {
+            Command::Acquire { events, .. } => {
+                self.waiting.insert(self.next_req, events);
+            }
+            Command::Plan { reply, .. } => self.plans.push_back(reply),
+            Command::Report { .. } | Command::Release { .. } => {}
+        }
+        Some(line)
+    }
+
+    /// Handles one line from rationd, returning a line to send back if any.
+    fn handle_line(&mut self, line: &str) -> Option<Vec<u8>> {
+        let response = match serde_json::from_str::<WireResponse>(line) {
+            Ok(response) => response,
+            Err(error) => {
+                debug!("ignoring an unreadable message from rationd ({error}): {line}");
+                return None;
+            }
+        };
+        match response {
+            WireResponse::Queued {
+                req,
+                position,
+                reason,
+            } => {
+                if let Some(events) = self.waiting.get(&req) {
+                    // If the waiter is gone, the entry stays until the grant
+                    // arrives, which is then released.
+                    _ = events.send(AcquireEvent::Queued { position, reason });
+                }
+                None
+            }
+            WireResponse::Granted {
+                req,
+                grant,
+                context,
+            } => {
+                let delivered = self.waiting.remove(&req).is_some_and(|events| {
+                    events
+                        .send(AcquireEvent::Granted { grant, context })
+                        .is_ok()
+                });
+                if delivered {
+                    None
+                } else {
+                    // Nobody waits for this grant anymore (the run was
+                    // cancelled, or the wait timed out): give it back.
+                    encode(&WireRequest::Release { grant }).ok()
+                }
+            }
+            WireResponse::Error {
+                req: Some(req),
+                message,
+            } => {
+                if let Some(events) = self.waiting.remove(&req) {
+                    _ = events.send(AcquireEvent::Refused(message));
+                }
+                None
+            }
+            WireResponse::Error { req: None, message } => {
+                // The reply to a report or a release, for a grant rationd no
+                // longer knows. Nothing to do about it.
+                debug!("rationd: {message}");
+                None
+            }
+            WireResponse::Projections { projections } => {
+                if let Some(reply) = self.plans.pop_front() {
+                    let durations = projections
+                        .into_iter()
+                        .map(|projection| projection.duration_ms.map(Duration::from_millis))
+                        .collect();
+                    _ = reply.send(Some(durations));
+                }
+                None
+            }
+            WireResponse::Welcome { .. } | WireResponse::Other => None,
+        }
+    }
+
+    /// Answers everything that waits, after the connection was lost.
+    fn lose(&mut self) {
+        for (_, events) in self.waiting.drain() {
+            _ = events.send(AcquireEvent::Lost);
+        }
+        for reply in self.plans.drain(..) {
+            _ = reply.send(None);
+        }
+    }
+
+    /// Answers a command that can't be sent.
+    fn reject(command: Command) {
+        match command {
+            Command::Acquire { events, .. } => _ = events.send(AcquireEvent::Lost),
+            Command::Plan { reply, .. } => _ = reply.send(None),
+            Command::Report { .. } | Command::Release { .. } => {}
+        }
+    }
+}
+
+/// Runs the connection until every client handle and grant is dropped.
+///
+/// Closing the connection makes rationd release whatever grants are still
+/// held.
+#[cfg(unix)]
+async fn run_connection(stream: Stream, mut commands: mpsc::UnboundedReceiver<Command>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let (read, mut write) = stream.into_split();
+    let mut lines = BufReader::new(read).lines();
+    let mut connection = Connection::default();
+    let mut connected = true;
+    loop {
+        tokio::select! {
+            command = commands.recv() => {
+                let Some(command) = command else {
+                    break;
+                };
+                if !connected {
+                    Connection::reject(command);
+                    continue;
+                }
+                if let Some(line) = connection.encode_command(command)
+                    && let Err(error) = write.write_all(&line).await
+                {
+                    debug!("writing to rationd: {error}");
+                    connected = false;
+                    connection.lose();
+                }
+            }
+            line = lines.next_line(), if connected => {
+                match line {
+                    Ok(Some(line)) => {
+                        if let Some(reply) = connection.handle_line(&line)
+                            && let Err(error) = write.write_all(&reply).await
+                        {
+                            debug!("writing to rationd: {error}");
+                            connected = false;
+                            connection.lose();
+                        }
+                    }
+                    Ok(None) => {
+                        debug!("rationd closed the connection");
+                        connected = false;
+                        connection.lose();
+                    }
+                    Err(error) => {
+                        debug!("reading from rationd: {error}");
+                        connected = false;
+                        connection.lose();
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+async fn run_connection(stream: Stream, _commands: mpsc::UnboundedReceiver<Command>) {
+    match stream {}
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use camino_tempfile::Utf8TempDir;
+    use serde_json::{Value, json};
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
+        net::{UnixListener, unix::OwnedWriteHalf},
+    };
+
+    /// A scripted rationd on a socket in a temporary directory.
+    struct FakeRationd {
+        lines: Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
+        write: OwnedWriteHalf,
+    }
+
+    impl FakeRationd {
+        /// Accepts one connection and answers the handshake.
+        async fn accept(listener: &UnixListener, version: u32) -> Self {
+            let (stream, _) = listener.accept().await.expect("connection accepted");
+            let (read, write) = stream.into_split();
+            let mut server = Self {
+                lines: BufReader::new(read).lines(),
+                write,
+            };
+            let hello = server.receive().await;
+            assert_eq!(hello["type"], "hello", "first message: {hello}");
+            assert_eq!(hello["client"], CLIENT_NAME);
+            server
+                .send(json!({ "type": "welcome", "version": version }))
+                .await;
+            server
+        }
+
+        async fn receive(&mut self) -> Value {
+            let line = self
+                .lines
+                .next_line()
+                .await
+                .expect("readable")
+                .expect("a line");
+            serde_json::from_str(&line).expect("valid JSON")
+        }
+
+        async fn send(&mut self, message: Value) {
+            let mut line = serde_json::to_vec(&message).expect("serializable");
+            line.push(b'\n');
+            self.write.write_all(&line).await.expect("writable");
+        }
+    }
+
+    fn socket() -> (Utf8TempDir, std::path::PathBuf, UnixListener) {
+        let dir = Utf8TempDir::with_prefix("nextest-ration-").expect("temporary directory");
+        let path = dir.path().join("rationd.sock").into_std_path_buf();
+        let listener = UnixListener::bind(&path).expect("socket bound");
+        (dir, path, listener)
+    }
+
+    fn request(client: &RationClient, test: &str) -> AdmissionRequest {
+        AdmissionRequest {
+            key: client.key("my-crate::tests", test),
+            label: format!("nextest my-crate::tests {test}"),
+            claims: vec!["grid:avatars".to_owned()],
+            default_cost: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn without_rationd_there_is_no_client() {
+        let dir = Utf8TempDir::with_prefix("nextest-ration-").expect("temporary directory");
+        let missing = dir.path().join("missing.sock").into_std_path_buf();
+        assert!(
+            RationClient::connect_at(&missing, "/repo/.git".to_owned(), None)
+                .await
+                .is_none(),
+            "a missing socket means no admission"
+        );
+    }
+
+    #[tokio::test]
+    async fn another_protocol_version_means_no_client() {
+        let (_dir, path, listener) = socket();
+        let server = tokio::spawn(async move {
+            let _server = FakeRationd::accept(&listener, PROTOCOL_VERSION + 1).await;
+        });
+        assert!(
+            RationClient::connect_at(&path, "/repo/.git".to_owned(), None)
+                .await
+                .is_none(),
+            "a protocol mismatch means no admission"
+        );
+        server.await.expect("server finished");
+    }
+
+    #[tokio::test]
+    async fn plan_acquire_report_and_release() {
+        let (_dir, path, listener) = socket();
+        let server = tokio::spawn(async move {
+            let mut server = FakeRationd::accept(&listener, PROTOCOL_VERSION).await;
+
+            let plan = server.receive().await;
+            assert_eq!(plan["type"], "plan");
+            assert_eq!(plan["keys"].as_array().map(Vec::len), Some(2));
+            assert_eq!(plan["keys"][0]["repo"], "/repo/.git");
+            assert_eq!(plan["keys"][0]["binary"], "my-crate::tests");
+            server
+                .send(json!({
+                    "type": "projections",
+                    "projections": [
+                        { "key": plan["keys"][0], "runs": 3, "duration_ms": 1500 },
+                        { "key": plan["keys"][1], "runs": 0 },
+                    ],
+                }))
+                .await;
+
+            let acquire = server.receive().await;
+            assert_eq!(acquire["type"], "acquire");
+            assert_eq!(acquire["key"]["test"], "slow");
+            assert_eq!(acquire["claims"], json!(["grid:avatars"]));
+            assert_eq!(
+                acquire["context"], "outer",
+                "nested under the enclosing grant"
+            );
+            let req = acquire["req"].clone();
+            server
+                .send(json!({ "type": "queued", "req": req, "position": 1, "reason": "cpu" }))
+                .await;
+            server
+                .send(json!({
+                    "type": "granted", "req": req, "grant": 7,
+                    "cost": { "cpu": 1.0, "mem": 0, "gpu": 0.0 }, "context": "inner",
+                }))
+                .await;
+
+            let report = server.receive().await;
+            assert_eq!(report["type"], "report");
+            assert_eq!(report["grant"], 7);
+            assert_eq!(report["usage"]["duration_ms"], 1200);
+            assert_eq!(report["usage"]["cpu_us"], 900_000);
+            assert_eq!(report["usage"]["outcome"], "success");
+            assert!(report["usage"]["queued_ms"].is_u64(), "queued time added");
+            server.send(json!({ "type": "ok" })).await;
+
+            let release = server.receive().await;
+            assert_eq!(release, json!({ "type": "release", "grant": 7 }));
+        });
+
+        let client =
+            RationClient::connect_at(&path, "/repo/.git".to_owned(), Some("outer".to_owned()))
+                .await
+                .expect("connected");
+        let durations = client
+            .plan(vec![
+                client.key("my-crate::tests", "slow"),
+                client.key("my-crate::tests", "new"),
+            ])
+            .await;
+        assert_eq!(
+            durations,
+            Some(vec![Some(Duration::from_millis(1500)), None])
+        );
+        let grant = client
+            .acquire(request(&client, "slow"))
+            .await
+            .expect("granted");
+        assert_eq!(grant.context(), "inner");
+        grant.report(RationUsage {
+            duration_ms: 1200,
+            cpu_us: Some(900_000),
+            outcome: Some(RationOutcome::Success),
+            ..RationUsage::default()
+        });
+        drop(grant);
+        server.await.expect("server checks passed");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_runs_the_test_anyway_and_keeps_admission() {
+        let (_dir, path, listener) = socket();
+        let server = tokio::spawn(async move {
+            let mut server = FakeRationd::accept(&listener, PROTOCOL_VERSION).await;
+            let first = server.receive().await;
+            server
+                .send(json!({
+                    "type": "error", "req": first["req"], "kind": "invalid",
+                    "message": "unknown resource",
+                }))
+                .await;
+            let second = server.receive().await;
+            assert_eq!(
+                second["type"], "acquire",
+                "admission goes on after a refusal"
+            );
+            server
+                .send(
+                    json!({ "type": "granted", "req": second["req"], "grant": 2, "context": "c" }),
+                )
+                .await;
+            let release = server.receive().await;
+            assert_eq!(release["type"], "release");
+        });
+        let client = RationClient::connect_at(&path, "/repo/.git".to_owned(), None)
+            .await
+            .expect("connected");
+        assert!(client.acquire(request(&client, "a")).await.is_none());
+        let grant = client.acquire(request(&client, "b")).await;
+        assert!(grant.is_some(), "the next test is admitted");
+        drop(grant);
+        server.await.expect("server checks passed");
+    }
+
+    #[tokio::test]
+    async fn a_lost_connection_ends_admission_for_the_run() {
+        let (_dir, path, listener) = socket();
+        let server = tokio::spawn(async move {
+            let mut server = FakeRationd::accept(&listener, PROTOCOL_VERSION).await;
+            let acquire = server.receive().await;
+            assert_eq!(acquire["type"], "acquire");
+            // Dropping the server closes the connection.
+        });
+        let client = RationClient::connect_at(&path, "/repo/.git".to_owned(), None)
+            .await
+            .expect("connected");
+        assert!(client.acquire(request(&client, "a")).await.is_none());
+        server.await.expect("server finished");
+        assert!(
+            client.acquire(request(&client, "b")).await.is_none(),
+            "the rest of the run goes without admission"
+        );
+        assert!(
+            client.plan(vec![client.key("b", "c")]).await.is_none(),
+            "and without a plan"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_grant_arriving_after_the_wait_was_dropped_is_released() {
+        let (_dir, path, listener) = socket();
+        let (acquired_tx, acquired_rx) = oneshot::channel();
+        let (dropped_tx, dropped_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let mut server = FakeRationd::accept(&listener, PROTOCOL_VERSION).await;
+            let acquire = server.receive().await;
+            _ = acquired_tx.send(());
+            // Grant only after the waiting side gave up.
+            dropped_rx.await.expect("the wait was dropped");
+            server
+                .send(
+                    json!({ "type": "granted", "req": acquire["req"], "grant": 9, "context": "c" }),
+                )
+                .await;
+            let release = server.receive().await;
+            assert_eq!(release, json!({ "type": "release", "grant": 9 }));
+        });
+        let client = RationClient::connect_at(&path, "/repo/.git".to_owned(), None)
+            .await
+            .expect("connected");
+        let wait = client.acquire(request(&client, "a"));
+        tokio::select! {
+            _ = wait => panic!("not granted yet"),
+            _ = acquired_rx => {}
+        }
+        _ = dropped_tx.send(());
+        server.await.expect("server checks passed");
+    }
+
+    #[tokio::test]
+    async fn the_connection_closes_once_every_handle_is_gone() {
+        let (_dir, path, listener) = socket();
+        let server = tokio::spawn(async move {
+            let mut server = FakeRationd::accept(&listener, PROTOCOL_VERSION).await;
+            let next = server.lines.next_line().await.expect("readable");
+            assert_eq!(next, None, "closed without further messages");
+        });
+        let client = RationClient::connect_at(&path, "/repo/.git".to_owned(), None)
+            .await
+            .expect("connected");
+        drop(client);
+        server.await.expect("server checks passed");
+    }
+
+    #[test]
+    fn messages_use_rationds_wire_format() {
+        let key = RationKey {
+            repo: "/repo/.git".into(),
+            binary: "b".to_owned(),
+            test: "t".to_owned(),
+        };
+        let cost = RationCost {
+            cpu: 2.0,
+            mem: 1 << 30,
+            gpu: 0.5,
+            vram: 0,
+        };
+        let line = encode(&WireRequest::Acquire {
+            req: 1,
+            key: &key,
+            class: "normal",
+            claims: &[],
+            context: None,
+            label: "l",
+            default_cost: Some(&cost),
+        })
+        .expect("encodable");
+        let value: Value = serde_json::from_slice(&line).expect("valid JSON");
+        assert_eq!(
+            value,
+            json!({
+                "type": "acquire", "req": 1,
+                "key": { "repo": "/repo/.git", "binary": "b", "test": "t" },
+                "class": "normal", "label": "l",
+                "default_cost": { "cpu": 2.0, "mem": 1_073_741_824_u64, "gpu": 0.5 },
+            })
+        );
+        assert_eq!(line.last(), Some(&b'\n'), "one message per line");
+
+        let unknown: WireResponse =
+            serde_json::from_str(r#"{"type":"status","budget":{}}"#).expect("parsed");
+        assert!(matches!(unknown, WireResponse::Other), "{unknown:?}");
+    }
+}

@@ -54,6 +54,7 @@ use std::{
     io,
     path::PathBuf,
     sync::{Arc, OnceLock},
+    time::Duration,
 };
 use swrite::{SWrite, swrite};
 use tokio::{runtime::Runtime, time::MissedTickBehavior};
@@ -1275,6 +1276,23 @@ impl<'a> TestPriorityQueue<'a> {
         tests.sort_by_key(|test| test.settings.priority());
 
         Self { tests }
+    }
+
+    /// Orders tests of the same priority by `duration`, longest first.
+    ///
+    /// Used with rationd's projections (fork-only). The sort is stable, so
+    /// tests of the same priority and duration keep their order.
+    pub(crate) fn longest_first(
+        mut self,
+        duration: impl Fn(&TestInstance<'a>) -> Duration,
+    ) -> Self {
+        self.tests.sort_by_key(|test| {
+            (
+                test.settings.priority(),
+                std::cmp::Reverse(duration(&test.instance)),
+            )
+        });
+        self
     }
 }
 

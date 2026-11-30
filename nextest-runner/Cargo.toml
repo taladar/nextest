@@ -85,6 +85,8 @@ tokio = { workspace = true, features = [
     "io-std",
     "io-util",
     "macros",
+    # For the optional connection to rationd (fork-only).
+    "net",
     "process",
     "rt",
     "rt-multi-thread",

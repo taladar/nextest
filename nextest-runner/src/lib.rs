@@ -25,6 +25,7 @@ pub mod output_spec;
 pub mod pager;
 pub mod partition;
 pub mod platform;
+mod ration;
 pub mod record;
 pub mod redact;
 pub mod reporter;

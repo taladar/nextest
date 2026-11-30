@@ -27,6 +27,7 @@ use crate::{
     double_spawn::DoubleSpawnInfo,
     errors::{ChildError, ChildFdError, ChildStartError, ErrorList},
     list::{TestExecuteContext, TestInstance, TestInstanceWithSettings, TestList},
+    ration::{self, AdmissionRequest, RationClient, RationGrant, RationOutcome, RationUsage},
     reporter::events::{
         ExecutionResult, ExecutionResultDescription, FailureStatus, InfoResponse, RetryData,
         SetupScriptInfoResponse, StressIndex, TestInfoResponse, TestSlotAssignment, UnitKind,
@@ -58,7 +59,7 @@ use tokio::{
     process::Child,
     sync::{
         mpsc::{UnboundedReceiver, UnboundedSender},
-        oneshot,
+        oneshot, watch,
     },
 };
 use tracing::{debug, instrument};
@@ -79,6 +80,10 @@ pub(super) struct ExecutorContext<'a> {
     force_flaky_result: Option<FlakyResult>,
     interceptor: Interceptor,
     version_env_vars: VersionEnvVars,
+    // The connection to rationd, if it admits the tests (fork-only).
+    ration: Option<RationClient>,
+    // Becomes true once the run is cancelled.
+    cancelled: watch::Receiver<bool>,
 }
 
 impl<'a> ExecutorContext<'a> {
@@ -95,6 +100,8 @@ impl<'a> ExecutorContext<'a> {
         force_flaky_result: Option<FlakyResult>,
         interceptor: Interceptor,
         version_env_vars: VersionEnvVars,
+        ration: Option<RationClient>,
+        cancelled: watch::Receiver<bool>,
     ) -> Self {
         Self {
             run_id,
@@ -108,6 +115,8 @@ impl<'a> ExecutorContext<'a> {
             force_flaky_result,
             interceptor,
             version_env_vars,
+            ration,
+            cancelled,
         }
     }
 
@@ -239,6 +248,15 @@ impl<'a> ExecutorContext<'a> {
             return;
         }
 
+        // Wait for rationd before the test counts as started, so that the
+        // time spent queued neither shows as running nor counts toward the
+        // slow timeout.
+        let grant = match self.wait_for_admission(&test.instance).await {
+            Admission::Granted(grant) => Some(grant),
+            Admission::RunWithout => None,
+            Admission::Cancelled => return,
+        };
+
         let (req_rx_tx, req_rx_rx) = oneshot::channel();
 
         let slot_assignment = TestSlotAssignment {
@@ -321,7 +339,14 @@ impl<'a> ExecutorContext<'a> {
                 delay_before_start: delay,
             };
 
-            let run_status = self.run_test(packet.clone(), &resp_tx, &mut req_rx).await;
+            let run_status = self
+                .run_test(packet.clone(), grant.as_ref(), &resp_tx, &mut req_rx)
+                .await;
+            if let Some(grant) = &grant
+                && let Some(usage) = attempt_usage(&run_status)
+            {
+                grant.report(usage);
+            }
 
             if run_status.result.is_success() {
                 // The test succeeded.
@@ -361,6 +386,9 @@ impl<'a> ExecutorContext<'a> {
         };
 
         drain_req_rx(req_rx, UnitExecuteStatus::Test(&last_run_status));
+        // Release the grant before reporting the result, so that the next
+        // test can be admitted as early as possible.
+        drop(grant);
 
         // At this point, either:
         // * the test has succeeded, or
@@ -382,6 +410,32 @@ impl<'a> ExecutorContext<'a> {
     // ---
     // Helper methods
     // ---
+
+    /// Waits until rationd admits a test, if rationd is in use.
+    async fn wait_for_admission(&self, test_instance: &TestInstance<'a>) -> Admission {
+        let Some(ration) = &self.ration else {
+            return Admission::RunWithout;
+        };
+        let mut cancelled = self.cancelled.clone();
+        if *cancelled.borrow_and_update() {
+            return Admission::Cancelled;
+        }
+        let binary_id = test_instance.suite_info.binary_id.as_str();
+        let request = AdmissionRequest {
+            key: ration.key(binary_id, test_instance.name.as_str()),
+            label: format!("nextest {binary_id} {}", test_instance.name),
+            claims: Vec::new(),
+            default_cost: None,
+        };
+        tokio::select! {
+            grant = ration.acquire(request) => match grant {
+                Some(grant) => Admission::Granted(grant),
+                None => Admission::RunWithout,
+            },
+            // An error means the dispatcher is gone, which also ends the run.
+            _ = cancelled.wait_for(|cancelled| *cancelled) => Admission::Cancelled,
+        }
+    }
 
     /// Run an individual setup script in its own process.
     #[instrument(level = "debug", skip(self, resp_tx, req_rx))]
@@ -705,13 +759,14 @@ impl<'a> ExecutorContext<'a> {
     async fn run_test(
         &self,
         test: TestPacket<'a>,
+        grant: Option<&RationGrant>,
         resp_tx: &UnboundedSender<ExecutorEvent<'a>>,
         req_rx: &mut UnboundedReceiver<RunUnitRequest<'a>>,
     ) -> InternalExecuteStatus<'a> {
         let mut stopwatch = crate::time::stopwatch();
 
         match self
-            .run_test_inner(test.clone(), &mut stopwatch, resp_tx, req_rx)
+            .run_test_inner(test.clone(), grant, &mut stopwatch, resp_tx, req_rx)
             .await
         {
             Ok(run_status) => run_status,
@@ -728,6 +783,7 @@ impl<'a> ExecutorContext<'a> {
     async fn run_test_inner(
         &self,
         test: TestPacket<'a>,
+        grant: Option<&RationGrant>,
         stopwatch: &mut StopwatchStart,
         resp_tx: &UnboundedSender<ExecutorEvent<'a>>,
         req_rx: &mut UnboundedReceiver<RunUnitRequest<'a>>,
@@ -810,6 +866,12 @@ impl<'a> ExecutorContext<'a> {
             self.test_list.workspace_root().as_str(),
         );
         self.version_env_vars.apply_env(command_mut);
+
+        if let Some(grant) = grant {
+            // Work the test asks rationd for is then nested in the test's
+            // grant.
+            command_mut.env(ration::CONTEXT_ENV, grant.context());
+        }
 
         test.setup_script_data.apply(
             &test.test_instance.to_test_query(),
@@ -1455,6 +1517,37 @@ async fn handle_delay_between_attempts<'a>(
 }
 
 /// Information about file descriptor leak detection.
+/// The outcome of waiting for rationd.
+#[derive(Debug)]
+enum Admission {
+    /// Admitted: hold the grant while the test runs.
+    Granted(RationGrant),
+    /// Not using rationd, or it went away: run the test without a grant.
+    RunWithout,
+    /// The run was cancelled while waiting: don't start the test.
+    Cancelled,
+}
+
+/// What a test attempt used, for rationd's history. `None` for an attempt
+/// that didn't run.
+fn attempt_usage(status: &InternalExecuteStatus<'_>) -> Option<RationUsage> {
+    let outcome = match status.result {
+        ExecutionResult::ExecFail => return None,
+        ExecutionResult::Fail {
+            failure_status: FailureStatus::Abort(_),
+            ..
+        } => RationOutcome::Signal,
+        ExecutionResult::Timeout { .. } => RationOutcome::Timeout,
+        result if result.is_success() => RationOutcome::Success,
+        _ => RationOutcome::Failure,
+    };
+    Some(RationUsage {
+        duration_ms: ration::duration_ms(status.stopwatch_end.active),
+        outcome: Some(outcome),
+        ..RationUsage::default()
+    })
+}
+
 #[derive(Debug, Clone, Copy)]
 enum LeakDetectInfo {
     /// No leak detected. File descriptors closed within the timeout period.
