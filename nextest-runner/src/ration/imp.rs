@@ -45,6 +45,20 @@ const SOCKET_ENV: &str = "RATION_SOCKET";
 /// to the test's own grant.
 pub(crate) const CONTEXT_ENV: &str = "RATION_CONTEXT";
 
+/// The environment variable carrying the units of named resources a grant
+/// was assigned (an avatar of a test account pool, a worktree), as JSON:
+/// `{"resource": [{"name": "unit", "data": {..}}]}`.
+///
+/// `ration run` sets it for its children, keeping the units of outer grants.
+/// Nextest does the same for each test whose grant got units: the test sees
+/// the units of the enclosing grants and its own.
+pub(crate) const UNITS_ENV: &str = "RATION_UNITS";
+
+/// The units of named resources by resource, as rationd sends them and
+/// [`UNITS_ENV`] carries them. The units are kept as JSON, since nextest
+/// only passes them on.
+pub(crate) type RationUnits = serde_json::Map<String, serde_json::Value>;
+
 /// The environment variable that turns admission off when set to `0`,
 /// `false`, or `off`.
 const DISABLE_ENV: &str = "NEXTEST_RATION";
@@ -183,6 +197,8 @@ pub(crate) struct RationClient {
     commands: mpsc::UnboundedSender<Command>,
     repo: Arc<str>,
     context: Option<Arc<str>>,
+    /// The units of the enclosing grants, from [`UNITS_ENV`].
+    inherited_units: Arc<RationUnits>,
     gave_up: Arc<AtomicBool>,
 }
 
@@ -211,7 +227,9 @@ impl RationClient {
             .ok()
             .filter(|token| !token.is_empty());
         let repo = repository_key(workspace_root).await;
-        Self::connect_at(&socket, repo, context).await
+        let mut client = Self::connect_at(&socket, repo, context).await?;
+        client.inherited_units = Arc::new(inherited_units());
+        Some(client)
     }
 
     /// Connects to rationd at `socket`, with an explicit repository and
@@ -245,6 +263,7 @@ impl RationClient {
             commands,
             repo: repo.into(),
             context: context.map(Into::into),
+            inherited_units: Arc::default(),
             gave_up: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -329,10 +348,15 @@ impl RationClient {
                 Ok(Some(AcquireEvent::Queued { position, reason })) => {
                     debug!("{label}: waiting for rationd (position {position}): {reason}");
                 }
-                Ok(Some(AcquireEvent::Granted { grant, context })) => {
+                Ok(Some(AcquireEvent::Granted {
+                    grant,
+                    context,
+                    units,
+                })) => {
                     return Some(RationGrant {
                         id: grant,
                         context,
+                        units_env: units_env(&self.inherited_units, units),
                         queued: started.elapsed(),
                         commands: self.commands.clone(),
                     });
@@ -371,6 +395,8 @@ impl RationClient {
 pub(crate) struct RationGrant {
     id: u64,
     context: String,
+    /// The value of [`UNITS_ENV`] for the test, if the grant got units.
+    units_env: Option<String>,
     queued: Duration,
     commands: mpsc::UnboundedSender<Command>,
 }
@@ -379,6 +405,14 @@ impl RationGrant {
     /// Returns the context token to pass to the test as `RATION_CONTEXT`.
     pub(crate) fn context(&self) -> &str {
         &self.context
+    }
+
+    /// Returns the value to pass to the test as `RATION_UNITS`: the units of
+    /// the enclosing grants and the units this grant was assigned. `None`
+    /// if the grant got no units, when the inherited variable reaches the
+    /// test unchanged.
+    pub(crate) fn units_env(&self) -> Option<&str> {
+        self.units_env.as_deref()
     }
 
     /// Reports what one attempt of the test used. Each report is one run in
@@ -400,6 +434,28 @@ impl Drop for RationGrant {
         // grant anyway.
         _ = self.commands.send(Command::Release { grant: self.id });
     }
+}
+
+/// Reads the units of the enclosing grants from [`UNITS_ENV`]; none if it is
+/// unset or unreadable.
+fn inherited_units() -> RationUnits {
+    std::env::var(UNITS_ENV)
+        .ok()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default()
+}
+
+/// The [`UNITS_ENV`] value for a test whose grant got `units`: the inherited
+/// units with the grant's added, a resource of the grant's replacing the same
+/// resource of an enclosing grant, as `ration run` does. `None` if the grant
+/// got no units.
+fn units_env(inherited: &RationUnits, units: RationUnits) -> Option<String> {
+    if units.is_empty() {
+        return None;
+    }
+    let mut all = inherited.clone();
+    all.extend(units);
+    serde_json::to_string(&all).ok()
 }
 
 /// Converts a duration to whole milliseconds, saturating.
@@ -471,8 +527,15 @@ enum Command {
 /// What the connection task tells a waiting acquire.
 #[derive(Debug)]
 enum AcquireEvent {
-    Queued { position: u32, reason: String },
-    Granted { grant: u64, context: String },
+    Queued {
+        position: u32,
+        reason: String,
+    },
+    Granted {
+        grant: u64,
+        context: String,
+        units: RationUnits,
+    },
     Refused(String),
     Lost,
 }
@@ -528,6 +591,10 @@ enum WireResponse {
         grant: u64,
         #[serde(default)]
         context: String,
+        /// The units assigned to the grant, by resource; absent from older
+        /// rationd versions and for grants claiming no pool.
+        #[serde(default)]
+        units: RationUnits,
     },
     Projections {
         projections: Vec<WireProjection>,
@@ -687,10 +754,15 @@ impl Connection {
                 req,
                 grant,
                 context,
+                units,
             } => {
                 let delivered = self.waiting.remove(&req).is_some_and(|events| {
                     events
-                        .send(AcquireEvent::Granted { grant, context })
+                        .send(AcquireEvent::Granted {
+                            grant,
+                            context,
+                            units,
+                        })
                         .is_ok()
                 });
                 if delivered {
@@ -943,6 +1015,7 @@ mod tests {
                 .send(json!({
                     "type": "granted", "req": req, "grant": 7,
                     "cost": { "cpu": 1.0, "mem": 0, "gpu": 0.0 }, "context": "inner",
+                    "units": { "grid:avatars": [{ "name": "avatar-b" }] },
                 }))
                 .await;
 
@@ -961,10 +1034,19 @@ mod tests {
             assert_eq!(release, json!({ "type": "release", "grant": 7 }));
         });
 
-        let client =
+        let mut client =
             RationClient::connect_at(&path, "/repo/.git".to_owned(), Some("outer".to_owned()))
                 .await
                 .expect("connected");
+        // the enclosing grant's units, as `connect` reads them from
+        // RATION_UNITS
+        client.inherited_units = Arc::new(
+            serde_json::from_value(json!({
+                "worktree:/r": [{ "name": "main", "data": { "path": "/r" } }],
+                "grid:avatars": [{ "name": "avatar-a" }],
+            }))
+            .expect("units"),
+        );
         let durations = client
             .plan(vec![
                 client.key("my-crate::tests", "slow"),
@@ -980,6 +1062,16 @@ mod tests {
             .await
             .expect("granted");
         assert_eq!(grant.context(), "inner");
+        let units: Value =
+            serde_json::from_str(grant.units_env().expect("the grant got units")).expect("JSON");
+        assert_eq!(
+            units,
+            json!({
+                "worktree:/r": [{ "name": "main", "data": { "path": "/r" } }],
+                "grid:avatars": [{ "name": "avatar-b" }],
+            }),
+            "the enclosing grant's units stay, the test's own replace the same resource"
+        );
         grant.report(RationUsage {
             duration_ms: 1200,
             cpu_us: Some(900_000),
@@ -1061,6 +1153,11 @@ mod tests {
         assert!(client.acquire(request(&client, "a")).await.is_none());
         let grant = client.acquire(request(&client, "b")).await;
         assert!(grant.is_some(), "the next test is admitted");
+        assert_eq!(
+            grant.as_ref().and_then(RationGrant::units_env),
+            None,
+            "without units, RATION_UNITS is left as it is"
+        );
         drop(grant);
         server.await.expect("server checks passed");
     }

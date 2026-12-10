@@ -943,6 +943,11 @@ impl<'a> ExecutorContext<'a> {
             // Work the test asks rationd for is then nested in the test's
             // grant.
             command_mut.env(ration::CONTEXT_ENV, grant.context());
+            // The units the grant was assigned, such as the test account
+            // a test is to log in with.
+            if let Some(units) = grant.units_env() {
+                command_mut.env(ration::UNITS_ENV, units);
+            }
         }
         if let Some(path) = measure_path {
             // Read by the double-spawn child, which removes it before
