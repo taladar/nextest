@@ -81,9 +81,11 @@ const PLAN_BATCH: usize = 100;
 /// key, which takes a while for thousands of tests.
 const PLAN_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// How long an acquire may go without any message from rationd before the
-/// test stops waiting and runs anyway. rationd repeats its `queued` message
-/// every few seconds while a request waits.
+/// How long an acquire may wait for rationd's first answer before the test
+/// stops waiting and runs anyway. Once rationd has answered (`queued`), the
+/// request waits as long as it takes: rationd repeats `queued` only when the
+/// position or the reason changes, so a test queued behind a long one hears
+/// nothing for minutes, and a lost connection is reported on its own.
 const QUEUE_SILENCE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// A history key: the repository, the test binary, and the test.
@@ -323,8 +325,8 @@ impl RationClient {
     /// Waits until rationd admits a test.
     ///
     /// `None` means "run it anyway": rationd refused the request (logged as a
-    /// warning), or it went away or stayed silent for too long (logged once
-    /// as a warning, after which the rest of the run goes without admission).
+    /// warning), or it went away or never answered it (logged once as a
+    /// warning, after which the rest of the run goes without admission).
     /// Dropping the returned future stops waiting; a grant that arrives
     /// later is released at once.
     pub(crate) async fn acquire(&self, request: AdmissionRequest) -> Option<RationGrant> {
@@ -343,9 +345,16 @@ impl RationClient {
             self.give_up("the connection to rationd is closed");
             return None;
         }
+        let mut answered = false;
         loop {
-            match tokio::time::timeout(QUEUE_SILENCE_TIMEOUT, receiver.recv()).await {
+            let event = if answered {
+                Ok(receiver.recv().await)
+            } else {
+                tokio::time::timeout(QUEUE_SILENCE_TIMEOUT, receiver.recv()).await
+            };
+            match event {
                 Ok(Some(AcquireEvent::Queued { position, reason })) => {
+                    answered = true;
                     debug!("{label}: waiting for rationd (position {position}): {reason}");
                 }
                 Ok(Some(AcquireEvent::Granted {
@@ -371,7 +380,7 @@ impl RationClient {
                 }
                 Err(_elapsed) => {
                     self.give_up(&format!(
-                        "rationd did not answer for {}s while {label} waited",
+                        "rationd did not answer {label}'s request for {}s",
                         QUEUE_SILENCE_TIMEOUT.as_secs()
                     ));
                     return None;
