@@ -28,8 +28,8 @@ use crate::{
     errors::{ChildError, ChildFdError, ChildStartError, ErrorList},
     list::{TestExecuteContext, TestInstance, TestInstanceWithSettings, TestList},
     ration::{
-        self, AdmissionRequest, FallbackLimits, FallbackPermit, Measurement, RationClient,
-        RationGrant, RationOutcome, RationUsage,
+        self, Acquired, AdmissionRequest, FallbackLimits, FallbackPermit, Measurement,
+        RationClient, RationGrant, RationOutcome, RationUsage,
     },
     reporter::events::{
         ExecutionResult, ExecutionResultDescription, FailureStatus, InfoResponse, RetryData,
@@ -293,11 +293,14 @@ impl<'a> ExecutorContext<'a> {
         // Wait for rationd before the test counts as started, so that the
         // time spent queued neither shows as running nor counts toward the
         // slow timeout.
-        let (grant, fallback) = match self.wait_for_admission(&test.instance, &settings).await {
-            Admission::Granted { grant, fallback } => (Some(grant), fallback),
-            Admission::RunWithout { fallback } => (None, fallback),
-            Admission::Cancelled => return,
-        };
+        // A test rationd refused for good fails without being run.
+        let (grant, fallback, refused) =
+            match self.wait_for_admission(&test.instance, &settings).await {
+                Admission::Granted { grant, fallback } => (Some(grant), fallback, None),
+                Admission::RunWithout { fallback } => (None, fallback, None),
+                Admission::Refused(message) => (None, None, Some(message)),
+                Admission::Cancelled => return,
+            };
 
         let (req_rx_tx, req_rx_rx) = oneshot::channel();
 
@@ -380,6 +383,19 @@ impl<'a> ExecutorContext<'a> {
                 setup_script_data: setup_script_data.clone(),
                 delay_before_start: delay,
             };
+
+            if let Some(message) = &refused {
+                // Not run, so retrying it would not change anything.
+                break InternalExecuteStatus {
+                    test: packet,
+                    slow_after: None,
+                    output: ChildExecutionOutput::StartError(ChildStartError::RationRefused(
+                        message.clone(),
+                    )),
+                    result: ExecutionResult::ExecFail,
+                    stopwatch_end: crate::time::stopwatch().snapshot(),
+                };
+            }
 
             let measure_path = grant.as_ref().and_then(|_| self.measure_path());
             let run_status = self
@@ -501,33 +517,31 @@ impl<'a> ExecutorContext<'a> {
         };
         let threads = settings.threads_required().compute(self.test_threads);
         let group = settings.test_group();
-        let grant = tokio::select! {
-            grant = ration.acquire(request) => grant,
+        let acquired = tokio::select! {
+            acquired = ration.acquire(request) => acquired,
             // An error means the dispatcher is gone, which also ends the run.
             _ = cancelled.wait_for(|cancelled| *cancelled) => return Admission::Cancelled,
         };
-        let Some(limits) = &self.fallback else {
-            return match grant {
-                Some(grant) => Admission::Granted {
-                    grant,
-                    fallback: None,
-                },
-                None => Admission::RunWithout { fallback: None },
-            };
-        };
-        match grant {
+        match acquired {
             // Counted, so that the tests let in without a grant wait for it.
-            Some(grant) => Admission::Granted {
+            Acquired::Granted(grant) => Admission::Granted {
                 grant,
-                fallback: Some(limits.enter_granted(group, threads)),
+                fallback: self
+                    .fallback
+                    .as_ref()
+                    .map(|limits| limits.enter_granted(group, threads)),
             },
-            // rationd's limits are gone for this test: it runs within the
-            // ones it would have had without rationd.
-            None => tokio::select! {
-                permit = limits.enter(group, threads) => Admission::RunWithout {
-                    fallback: Some(permit),
+            Acquired::Refused(message) => Admission::Refused(message),
+            // rationd is gone: the test runs within the limits it would have
+            // had without rationd.
+            Acquired::RunWithout => match &self.fallback {
+                None => Admission::RunWithout { fallback: None },
+                Some(limits) => tokio::select! {
+                    permit = limits.enter(group, threads) => Admission::RunWithout {
+                        fallback: Some(permit),
+                    },
+                    _ = cancelled.wait_for(|cancelled| *cancelled) => Admission::Cancelled,
                 },
-                _ = cancelled.wait_for(|cancelled| *cancelled) => Admission::Cancelled,
             },
         }
     }
@@ -1640,13 +1654,15 @@ enum Admission {
         /// Its place within the limits of the tests without a grant.
         fallback: Option<FallbackPermit>,
     },
-    /// Not using rationd, or it went away or refused the test: run the test
-    /// without a grant.
+    /// Not using rationd, or it went away: run the test without a grant.
     RunWithout {
         /// Its place within the limits it would have had without rationd,
         /// while rationd is in use.
         fallback: Option<FallbackPermit>,
     },
+    /// rationd refused the test for good, with its message: fail it without
+    /// running it.
+    Refused(String),
     /// The run was cancelled while waiting: don't start the test.
     Cancelled,
 }

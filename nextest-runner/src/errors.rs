@@ -480,6 +480,12 @@ pub enum ChildStartError {
     /// An error occurred while spawning the child process.
     #[error("error spawning child process")]
     Spawn(#[source] Arc<std::io::Error>),
+
+    /// rationd refused to admit the test, so it was not started
+    /// (fork-only): its claims name a resource rationd does not know or the
+    /// user may not use, or the request was otherwise wrong.
+    #[error("rationd refused to admit the test: {0}")]
+    RationRefused(String),
 }
 
 /// An error that occurred while reading the output of a setup script.

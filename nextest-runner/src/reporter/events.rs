@@ -1670,6 +1670,12 @@ pub enum ChildStartErrorDescription {
         /// The source error.
         source: SerializableError,
     },
+
+    /// rationd refused to admit the test (fork-only).
+    RationRefused {
+        /// rationd's message.
+        message: String,
+    },
 }
 
 impl fmt::Display for ChildStartErrorDescription {
@@ -1679,6 +1685,9 @@ impl fmt::Display for ChildStartErrorDescription {
                 write!(f, "error creating temporary path for setup script")
             }
             Self::Spawn { .. } => write!(f, "error spawning child process"),
+            Self::RationRefused { message } => {
+                write!(f, "rationd refused to admit the test: {message}")
+            }
         }
     }
 }
@@ -1687,6 +1696,7 @@ impl std::error::Error for ChildStartErrorDescription {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::TempPath { source } | Self::Spawn { source } => Some(source),
+            Self::RationRefused { .. } => None,
         }
     }
 }
@@ -1948,6 +1958,7 @@ impl From<ChildStartError> for ChildStartErrorDescription {
             ChildStartError::Spawn(e) => Self::Spawn {
                 source: SerializableError::new(&*e),
             },
+            ChildStartError::RationRefused(message) => Self::RationRefused { message },
         }
     }
 }

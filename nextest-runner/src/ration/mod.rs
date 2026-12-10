@@ -14,7 +14,9 @@
 //! debug log line, and nextest behaves exactly as without this module. If
 //! rationd goes away in the middle of a run, the remaining tests run without
 //! admission after one warning, within the limits they would have had
-//! without rationd ([`FallbackLimits`]).
+//! without rationd ([`FallbackLimits`]). A refusal is no such case: a full
+//! queue makes the test ask again later, and any other refusal fails the
+//! test with rationd's message.
 
 mod fallback;
 mod imp;

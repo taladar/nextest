@@ -324,17 +324,50 @@ impl RationClient {
 
     /// Waits until rationd admits a test.
     ///
-    /// `None` means "run it anyway": rationd refused the request (logged as a
-    /// warning), or it went away or never answered it (logged once as a
-    /// warning, after which the rest of the run goes without admission).
-    /// Dropping the returned future stops waiting; a grant that arrives
-    /// later is released at once.
-    pub(crate) async fn acquire(&self, request: AdmissionRequest) -> Option<RationGrant> {
-        if self.gave_up.load(Ordering::Relaxed) {
-            return None;
-        }
+    /// [`Acquired::RunWithout`] means "run it anyway": rationd went away or
+    /// never answered (logged once as a warning, after which the rest of the
+    /// run goes without admission). A refusal for the moment (rationd's queue
+    /// is full) is no such answer: the request is made again after a delay,
+    /// until rationd admits it. Any other refusal is
+    /// [`Acquired::Refused`]. Dropping the returned future stops waiting; a
+    /// grant that arrives later is released at once.
+    pub(crate) async fn acquire(&self, request: AdmissionRequest) -> Acquired {
         let label = request.label.clone();
         let started = Instant::now();
+        // Whether rationd answered at all, so that its silence after that is
+        // a wait in its queue rather than a dead rationd.
+        let mut answered = false;
+        let mut refusals = 0;
+        loop {
+            match self
+                .acquire_once(request.clone(), &label, started, &mut answered)
+                .await
+            {
+                Attempt::Done(acquired) => return acquired,
+                Attempt::AskAgain(message) => {
+                    let delay = retry_delay(refusals);
+                    refusals = refusals.saturating_add(1);
+                    debug!(
+                        "{label}: rationd cannot queue it now, asking again in {}s: {message}",
+                        delay.as_secs()
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+            }
+        }
+    }
+
+    /// Asks rationd once to admit a test, and waits for its answer.
+    async fn acquire_once(
+        &self,
+        request: AdmissionRequest,
+        label: &str,
+        started: Instant,
+        answered: &mut bool,
+    ) -> Attempt {
+        if self.gave_up.load(Ordering::Relaxed) {
+            return Attempt::Done(Acquired::RunWithout);
+        }
         let (events, mut receiver) = mpsc::unbounded_channel();
         let command = Command::Acquire {
             request,
@@ -343,18 +376,17 @@ impl RationClient {
         };
         if self.commands.send(command).is_err() {
             self.give_up("the connection to rationd is closed");
-            return None;
+            return Attempt::Done(Acquired::RunWithout);
         }
-        let mut answered = false;
         loop {
-            let event = if answered {
+            let event = if *answered {
                 Ok(receiver.recv().await)
             } else {
                 tokio::time::timeout(QUEUE_SILENCE_TIMEOUT, receiver.recv()).await
             };
             match event {
                 Ok(Some(AcquireEvent::Queued { position, reason })) => {
-                    answered = true;
+                    *answered = true;
                     debug!("{label}: waiting for rationd (position {position}): {reason}");
                 }
                 Ok(Some(AcquireEvent::Granted {
@@ -362,28 +394,32 @@ impl RationClient {
                     context,
                     units,
                 })) => {
-                    return Some(RationGrant {
+                    return Attempt::Done(Acquired::Granted(RationGrant {
                         id: grant,
                         context,
                         units_env: units_env(&self.inherited_units, units),
                         queued: started.elapsed(),
                         commands: self.commands.clone(),
-                    });
+                    }));
                 }
-                Ok(Some(AcquireEvent::Refused(message))) => {
-                    warn!("rationd refused to admit {label}, running it anyway: {message}");
-                    return None;
+                Ok(Some(AcquireEvent::Refused { kind, message })) => {
+                    // An answer all the same: rationd is there.
+                    *answered = true;
+                    if refused_for_now(&kind) {
+                        return Attempt::AskAgain(message);
+                    }
+                    return Attempt::Done(Acquired::Refused(format!("{message} ({kind})")));
                 }
                 Ok(Some(AcquireEvent::Lost) | None) => {
                     self.give_up("the connection to rationd was lost");
-                    return None;
+                    return Attempt::Done(Acquired::RunWithout);
                 }
                 Err(_elapsed) => {
                     self.give_up(&format!(
                         "rationd did not answer {label}'s request for {}s",
                         QUEUE_SILENCE_TIMEOUT.as_secs()
                     ));
-                    return None;
+                    return Attempt::Done(Acquired::RunWithout);
                 }
             }
         }
@@ -545,8 +581,49 @@ enum AcquireEvent {
         context: String,
         units: RationUnits,
     },
-    Refused(String),
+    Refused {
+        /// rationd's `kind` of the error, such as `busy` or `invalid`.
+        kind: String,
+        message: String,
+    },
     Lost,
+}
+
+/// Whether rationd refused a request of `kind` only for the moment, so that
+/// asking again later may succeed: its queue was full (`busy`), or the
+/// request waited past its own deadline (`timeout`). Every other kind is a
+/// mistake in the request or in rationd that asking again will not mend.
+fn refused_for_now(kind: &str) -> bool {
+    matches!(kind, "busy" | "timeout")
+}
+
+/// How long to wait before asking again after a refusal for the moment,
+/// by the number of refusals so far: doubling from 1 s up to 10 s.
+fn retry_delay(refusals: u32) -> Duration {
+    Duration::from_secs(1u64 << refusals.min(4)).min(RETRY_DELAY_MAX)
+}
+
+/// The outcome of asking rationd once.
+enum Attempt {
+    Done(Acquired),
+    /// Refused for the moment, with rationd's message: ask again later.
+    AskAgain(String),
+}
+
+/// The longest wait between asking again after a refusal for the moment.
+const RETRY_DELAY_MAX: Duration = Duration::from_secs(10);
+
+/// The outcome of waiting for rationd.
+#[derive(Debug)]
+pub(crate) enum Acquired {
+    /// Admitted: hold the grant while the test runs.
+    Granted(RationGrant),
+    /// rationd is gone or never answered: run the test without it.
+    RunWithout,
+    /// rationd refused the request for good, with its message: the request
+    /// is wrong (a claim of a resource it does not know or that the user
+    /// may not use, say), so the test must not run as if it were admitted.
+    Refused(String),
 }
 
 /// A message to rationd.
@@ -611,6 +688,8 @@ enum WireResponse {
     Error {
         #[serde(default)]
         req: Option<u64>,
+        #[serde(default)]
+        kind: String,
         #[serde(default)]
         message: String,
     },
@@ -784,14 +863,17 @@ impl Connection {
             }
             WireResponse::Error {
                 req: Some(req),
+                kind,
                 message,
             } => {
                 if let Some(events) = self.waiting.remove(&req) {
-                    _ = events.send(AcquireEvent::Refused(message));
+                    _ = events.send(AcquireEvent::Refused { kind, message });
                 }
                 None
             }
-            WireResponse::Error { req: None, message } => {
+            WireResponse::Error {
+                req: None, message, ..
+            } => {
                 // The reply to a report or a release, for a grant rationd no
                 // longer knows. Nothing to do about it.
                 debug!("rationd: {message}");
@@ -1066,10 +1148,7 @@ mod tests {
             durations,
             Some(vec![Some(Duration::from_millis(1500)), None])
         );
-        let grant = client
-            .acquire(request(&client, "slow"))
-            .await
-            .expect("granted");
+        let grant = granted(client.acquire(request(&client, "slow")).await);
         assert_eq!(grant.context(), "inner");
         let units: Value =
             serde_json::from_str(grant.units_env().expect("the grant got units")).expect("JSON");
@@ -1131,8 +1210,19 @@ mod tests {
         server.await.expect("server checks passed");
     }
 
+    /// The grant of an admitted test.
+    #[track_caller]
+    fn granted(acquired: Acquired) -> RationGrant {
+        match acquired {
+            Acquired::Granted(grant) => grant,
+            other => panic!("expected a grant, got {other:?}"),
+        }
+    }
+
+    /// A refusal for good is the test's refusal, with rationd's message;
+    /// admission goes on for the other tests.
     #[tokio::test]
-    async fn a_refusal_runs_the_test_anyway_and_keeps_admission() {
+    async fn a_refusal_refuses_the_test_and_keeps_admission() {
         let (_dir, path, listener) = socket();
         let server = tokio::spawn(async move {
             let mut server = FakeRationd::accept(&listener, PROTOCOL_VERSION).await;
@@ -1144,10 +1234,7 @@ mod tests {
                 }))
                 .await;
             let second = server.receive().await;
-            assert_eq!(
-                second["type"], "acquire",
-                "admission goes on after a refusal"
-            );
+            assert_eq!(second["key"]["test"], "b", "test a is not asked for again");
             server
                 .send(
                     json!({ "type": "granted", "req": second["req"], "grant": 2, "context": "c" }),
@@ -1159,16 +1246,64 @@ mod tests {
         let client = RationClient::connect_at(&path, "/repo/.git".to_owned(), None)
             .await
             .expect("connected");
-        assert!(client.acquire(request(&client, "a")).await.is_none());
-        let grant = client.acquire(request(&client, "b")).await;
-        assert!(grant.is_some(), "the next test is admitted");
+        match client.acquire(request(&client, "a")).await {
+            Acquired::Refused(message) => assert_eq!(message, "unknown resource (invalid)"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        let grant = granted(client.acquire(request(&client, "b")).await);
         assert_eq!(
-            grant.as_ref().and_then(RationGrant::units_env),
+            grant.units_env(),
             None,
             "without units, RATION_UNITS is left as it is"
         );
         drop(grant);
         server.await.expect("server checks passed");
+    }
+
+    /// A full queue refuses only for the moment: the request is made again
+    /// until rationd admits it, and the test never runs without a grant.
+    #[tokio::test]
+    async fn a_busy_rationd_is_asked_again_until_it_admits_the_test() {
+        let (_dir, path, listener) = socket();
+        let server = tokio::spawn(async move {
+            let mut server = FakeRationd::accept(&listener, PROTOCOL_VERSION).await;
+            let first = server.receive().await;
+            server
+                .send(json!({
+                    "type": "error", "req": first["req"], "kind": "busy",
+                    "message": "512 requests are waiting already",
+                }))
+                .await;
+            let second = server.receive().await;
+            assert_eq!(second["type"], "acquire", "asked again: {second}");
+            assert_eq!(second["key"]["test"], "a");
+            assert_ne!(second["req"], first["req"], "as a new request");
+            server
+                .send(
+                    json!({ "type": "granted", "req": second["req"], "grant": 3, "context": "c" }),
+                )
+                .await;
+            let release = server.receive().await;
+            assert_eq!(release, json!({ "type": "release", "grant": 3 }));
+        });
+        let client = RationClient::connect_at(&path, "/repo/.git".to_owned(), None)
+            .await
+            .expect("connected");
+        let grant = granted(client.acquire(request(&client, "a")).await);
+        drop(grant);
+        server.await.expect("server checks passed");
+    }
+
+    #[test]
+    fn only_busy_and_timeout_are_refusals_for_the_moment() {
+        assert!(refused_for_now("busy"));
+        assert!(refused_for_now("timeout"));
+        for kind in ["invalid", "denied", "not_found", "internal", ""] {
+            assert!(!refused_for_now(kind), "{kind}");
+        }
+        assert_eq!(retry_delay(0), Duration::from_secs(1));
+        assert_eq!(retry_delay(2), Duration::from_secs(4));
+        assert_eq!(retry_delay(9), RETRY_DELAY_MAX);
     }
 
     #[tokio::test]
@@ -1183,10 +1318,16 @@ mod tests {
         let client = RationClient::connect_at(&path, "/repo/.git".to_owned(), None)
             .await
             .expect("connected");
-        assert!(client.acquire(request(&client, "a")).await.is_none());
+        assert!(matches!(
+            client.acquire(request(&client, "a")).await,
+            Acquired::RunWithout
+        ));
         server.await.expect("server finished");
         assert!(
-            client.acquire(request(&client, "b")).await.is_none(),
+            matches!(
+                client.acquire(request(&client, "b")).await,
+                Acquired::RunWithout
+            ),
             "the rest of the run goes without admission"
         );
         assert!(

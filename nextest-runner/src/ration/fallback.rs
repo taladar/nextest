@@ -6,8 +6,8 @@
 //! While rationd admits the tests, nextest runs up to `ration-test-threads`
 //! at once and lifts the `max-threads` of the groups marked
 //! `ration-managed`, since rationd's admission is the real limit. A test
-//! that runs without a grant, because rationd went away or never answered
-//! or refused it, has no such limit; [`FallbackLimits`] gives it the ones it
+//! that runs without a grant, because rationd went away or never answered,
+//! has no such limit; [`FallbackLimits`] gives it the ones it
 //! would have had without rationd: the profile's `test-threads` and each
 //! managed group's `max-threads`. The tests that run on a grant count
 //! toward these limits too, without waiting for them, so that a test let
