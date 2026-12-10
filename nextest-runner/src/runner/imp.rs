@@ -771,7 +771,9 @@ impl<'a> TestRunnerInner<'a> {
                 .iter()
                 .map(|(group_name, config)| {
                     // While rationd admits the tests, it limits the groups
-                    // marked as managed by it (fork-only).
+                    // marked as managed by it (fork-only). A test it does
+                    // not admit waits for the group's own limit in the
+                    // executor instead (ration::FallbackLimits).
                     let max_threads = if config.ration_managed && self.ration.is_some() {
                         self.test_threads
                     } else {

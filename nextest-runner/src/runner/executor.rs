@@ -28,7 +28,8 @@ use crate::{
     errors::{ChildError, ChildFdError, ChildStartError, ErrorList},
     list::{TestExecuteContext, TestInstance, TestInstanceWithSettings, TestList},
     ration::{
-        self, AdmissionRequest, Measurement, RationClient, RationGrant, RationOutcome, RationUsage,
+        self, AdmissionRequest, FallbackLimits, FallbackPermit, Measurement, RationClient,
+        RationGrant, RationOutcome, RationUsage,
     },
     reporter::events::{
         ExecutionResult, ExecutionResultDescription, FailureStatus, InfoResponse, RetryData,
@@ -89,6 +90,9 @@ pub(super) struct ExecutorContext<'a> {
     version_env_vars: VersionEnvVars,
     // The connection to rationd, if it admits the tests (fork-only).
     ration: Option<RationClient>,
+    // The limits of the tests that run without rationd's grant while
+    // rationd is in use: the ones they would have had without it.
+    fallback: Option<FallbackLimits>,
     // Becomes true once the run is cancelled.
     cancelled: watch::Receiver<bool>,
     // Where the double-spawn children write their measurements of the tests,
@@ -134,6 +138,9 @@ impl<'a> ExecutorContext<'a> {
         let io_device = measure_dir
             .as_ref()
             .and_then(|_| ration::device_number(test_list.target_directory()));
+        let fallback = ration
+            .as_ref()
+            .map(|_| FallbackLimits::new(profile, test_threads));
         Self {
             run_id,
             profile,
@@ -147,6 +154,7 @@ impl<'a> ExecutorContext<'a> {
             interceptor,
             version_env_vars,
             ration,
+            fallback,
             cancelled,
             measure_dir,
             measure_count: AtomicU64::new(0),
@@ -285,9 +293,9 @@ impl<'a> ExecutorContext<'a> {
         // Wait for rationd before the test counts as started, so that the
         // time spent queued neither shows as running nor counts toward the
         // slow timeout.
-        let grant = match self.wait_for_admission(&test.instance, &settings).await {
-            Admission::Granted(grant) => Some(grant),
-            Admission::RunWithout => None,
+        let (grant, fallback) = match self.wait_for_admission(&test.instance, &settings).await {
+            Admission::Granted { grant, fallback } => (Some(grant), fallback),
+            Admission::RunWithout { fallback } => (None, fallback),
             Admission::Cancelled => return,
         };
 
@@ -434,6 +442,7 @@ impl<'a> ExecutorContext<'a> {
         // Release the grant before reporting the result, so that the next
         // test can be admitted as early as possible.
         drop(grant);
+        drop(fallback);
 
         // At this point, either:
         // * the test has succeeded, or
@@ -471,7 +480,7 @@ impl<'a> ExecutorContext<'a> {
         settings: &TestSettings<'a>,
     ) -> Admission {
         let Some(ration) = &self.ration else {
-            return Admission::RunWithout;
+            return Admission::RunWithout { fallback: None };
         };
         let mut cancelled = self.cancelled.clone();
         if *cancelled.borrow_and_update() {
@@ -490,13 +499,36 @@ impl<'a> ExecutorContext<'a> {
                 .ration_cost()
                 .map(|cost| cost.to_cost(settings.threads_required().compute(self.test_threads))),
         };
-        tokio::select! {
-            grant = ration.acquire(request) => match grant {
-                Some(grant) => Admission::Granted(grant),
-                None => Admission::RunWithout,
-            },
+        let threads = settings.threads_required().compute(self.test_threads);
+        let group = settings.test_group();
+        let grant = tokio::select! {
+            grant = ration.acquire(request) => grant,
             // An error means the dispatcher is gone, which also ends the run.
-            _ = cancelled.wait_for(|cancelled| *cancelled) => Admission::Cancelled,
+            _ = cancelled.wait_for(|cancelled| *cancelled) => return Admission::Cancelled,
+        };
+        let Some(limits) = &self.fallback else {
+            return match grant {
+                Some(grant) => Admission::Granted {
+                    grant,
+                    fallback: None,
+                },
+                None => Admission::RunWithout { fallback: None },
+            };
+        };
+        match grant {
+            // Counted, so that the tests let in without a grant wait for it.
+            Some(grant) => Admission::Granted {
+                grant,
+                fallback: Some(limits.enter_granted(group, threads)),
+            },
+            // rationd's limits are gone for this test: it runs within the
+            // ones it would have had without rationd.
+            None => tokio::select! {
+                permit = limits.enter(group, threads) => Admission::RunWithout {
+                    fallback: Some(permit),
+                },
+                _ = cancelled.wait_for(|cancelled| *cancelled) => Admission::Cancelled,
+            },
         }
     }
 
@@ -1603,9 +1635,18 @@ async fn handle_delay_between_attempts<'a>(
 #[derive(Debug)]
 enum Admission {
     /// Admitted: hold the grant while the test runs.
-    Granted(RationGrant),
-    /// Not using rationd, or it went away: run the test without a grant.
-    RunWithout,
+    Granted {
+        grant: RationGrant,
+        /// Its place within the limits of the tests without a grant.
+        fallback: Option<FallbackPermit>,
+    },
+    /// Not using rationd, or it went away or refused the test: run the test
+    /// without a grant.
+    RunWithout {
+        /// Its place within the limits it would have had without rationd,
+        /// while rationd is in use.
+        fallback: Option<FallbackPermit>,
+    },
     /// The run was cancelled while waiting: don't start the test.
     Cancelled,
 }

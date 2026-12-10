@@ -13,12 +13,15 @@
 //! `NEXTEST_RATION=0`), [`RationClient::connect`] returns `None` after one
 //! debug log line, and nextest behaves exactly as without this module. If
 //! rationd goes away in the middle of a run, the remaining tests run without
-//! admission after one warning.
+//! admission after one warning, within the limits they would have had
+//! without rationd ([`FallbackLimits`]).
 
+mod fallback;
 mod imp;
 mod measure;
 mod order;
 
+pub(crate) use fallback::{FallbackLimits, FallbackPermit};
 pub(crate) use imp::*;
 #[cfg(unix)]
 pub(crate) use measure::run_measured;
