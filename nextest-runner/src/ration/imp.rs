@@ -12,7 +12,10 @@
 //! One task owns the connection (see [`run_connection`]). Test tasks talk to
 //! it through [`RationClient`] and [`RationGrant`], which send commands over
 //! a channel: an acquire carries its own channel for the replies to it, so
-//! any number of tests can wait on one connection at the same time.
+//! any number of tests can wait on one connection at the same time. If
+//! rationd closes the connection (a crash; a restart keeps it), the task
+//! reconnects, takes the grants of running tests back, and asks again for the
+//! waiting ones in their place in rationd's queue.
 
 use camino::Utf8Path;
 use serde::{Deserialize, Serialize};
@@ -68,6 +71,17 @@ const CLIENT_NAME: &str = "cargo-nextest";
 
 /// How long the connection and the handshake may take.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the connection task tries to reconnect after rationd closed the
+/// connection, before the rest of the run goes without admission.
+///
+/// A restart of rationd normally keeps the connection; after a crash, rationd
+/// closes it, comes back within seconds, and keeps the grants of the tests
+/// that are running for a while so they can be taken back.
+const RECONNECT_PATIENCE: Duration = Duration::from_secs(60);
+
+/// The longest pause between two attempts to reconnect.
+const RECONNECT_PAUSE_MAX: Duration = Duration::from_secs(2);
 
 /// The number of keys per `plan` request.
 ///
@@ -241,6 +255,17 @@ impl RationClient {
         repo: String,
         context: Option<String>,
     ) -> Option<Self> {
+        Self::connect_with(socket, repo, context, RECONNECT_PATIENCE).await
+    }
+
+    /// [`Self::connect_at`], trying to reconnect for up to `patience` when
+    /// rationd closes the connection.
+    async fn connect_with(
+        socket: &std::path::Path,
+        repo: String,
+        context: Option<String>,
+        patience: Duration,
+    ) -> Option<Self> {
         let stream = match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(socket)).await {
             Ok(Ok(stream)) => stream,
             Ok(Err(error)) => {
@@ -260,7 +285,12 @@ impl RationClient {
         };
         debug!("rationd admits the tests ({})", socket.display());
         let (commands, receiver) = mpsc::unbounded_channel();
-        tokio::spawn(run_connection(stream, receiver));
+        tokio::spawn(run_connection(
+            socket.to_path_buf(),
+            patience,
+            stream,
+            receiver,
+        ));
         Some(Self {
             commands,
             repo: repo.into(),
@@ -645,9 +675,20 @@ enum WireRequest<'a> {
         label: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
         default_cost: Option<&'a RationCost>,
+        /// When the request was first sent, in milliseconds since the Unix
+        /// epoch, if it is sent again after a lost connection: it keeps its
+        /// place in rationd's queue.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        queued_since_ms: Option<i64>,
     },
     Release {
         grant: u64,
+    },
+    /// Takes a grant back on a new connection after rationd lost the one it
+    /// was given on.
+    Reattach {
+        grant: u64,
+        context: &'a str,
     },
     Report {
         grant: u64,
@@ -758,42 +799,115 @@ fn encode(message: &WireRequest<'_>) -> std::io::Result<Vec<u8>> {
     Ok(line)
 }
 
+/// An acquire waiting for its reply, kept so that it can be sent again on a
+/// new connection.
+#[derive(Debug)]
+struct Waiter {
+    events: mpsc::UnboundedSender<AcquireEvent>,
+    request: AdmissionRequest,
+    context: Option<Arc<str>>,
+    /// When it was first sent, in milliseconds since the Unix epoch.
+    since_ms: i64,
+}
+
 /// The state of the connection task.
 #[derive(Debug, Default)]
 struct Connection {
     next_req: u64,
     /// The acquires waiting for a reply, by request ID.
-    waiting: HashMap<u64, mpsc::UnboundedSender<AcquireEvent>>,
+    waiting: HashMap<u64, Waiter>,
     /// The plans waiting for a reply, in the order they were sent. rationd
     /// answers requests other than acquires in order.
     plans: VecDeque<oneshot::Sender<Option<Vec<Option<Duration>>>>>,
+    /// The grants held by tests, with their context tokens, to take back on
+    /// a new connection.
+    held: HashMap<u64, String>,
+}
+
+/// Milliseconds since the Unix epoch.
+fn wall_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+        })
 }
 
 impl Connection {
+    /// The line asking for `waiter`'s grant as request `req`.
+    fn encode_acquire(req: u64, waiter: &Waiter, again: bool) -> std::io::Result<Vec<u8>> {
+        encode(&WireRequest::Acquire {
+            req,
+            key: &waiter.request.key,
+            class: "normal",
+            claims: &waiter.request.claims,
+            context: waiter.context.as_deref(),
+            label: &waiter.request.label,
+            default_cost: waiter.request.default_cost.as_ref(),
+            queued_since_ms: again.then_some(waiter.since_ms),
+        })
+    }
+
+    /// The lines to send on a new connection after the old one was lost:
+    /// the held grants are taken back, and the waiting acquires asked for
+    /// again in their place in the queue. Plans waiting for a reply get
+    /// none.
+    fn resume(&mut self) -> Vec<Vec<u8>> {
+        for reply in self.plans.drain(..) {
+            _ = reply.send(None);
+        }
+        let mut lines: Vec<Vec<u8>> = self
+            .held
+            .iter()
+            .filter_map(|(grant, context)| {
+                encode(&WireRequest::Reattach {
+                    grant: *grant,
+                    context,
+                })
+                .ok()
+            })
+            .collect();
+        let mut waiting: Vec<(&u64, &Waiter)> = self.waiting.iter().collect();
+        waiting.sort_by_key(|(req, _)| **req);
+        lines.extend(
+            waiting
+                .into_iter()
+                .filter_map(|(req, waiter)| Self::encode_acquire(*req, waiter, true).ok()),
+        );
+        lines
+    }
+
     /// Turns a command into the line to send, registering what waits for a
     /// reply.
     fn encode_command(&mut self, command: Command) -> Option<Vec<u8>> {
         let encoded = match &command {
             Command::Acquire {
-                request, context, ..
+                request,
+                context,
+                events,
             } => {
                 self.next_req = self.next_req.wrapping_add(1);
-                encode(&WireRequest::Acquire {
-                    req: self.next_req,
-                    key: &request.key,
-                    class: "normal",
-                    claims: &request.claims,
-                    context: context.as_deref(),
-                    label: &request.label,
-                    default_cost: request.default_cost.as_ref(),
-                })
+                let waiter = Waiter {
+                    events: events.clone(),
+                    request: request.clone(),
+                    context: context.clone(),
+                    since_ms: wall_ms(),
+                };
+                let line = Self::encode_acquire(self.next_req, &waiter, false);
+                if line.is_ok() {
+                    self.waiting.insert(self.next_req, waiter);
+                }
+                line
             }
             Command::Plan { keys, .. } => encode(&WireRequest::Plan { keys }),
             Command::Report { grant, usage } => encode(&WireRequest::Report {
                 grant: *grant,
                 usage,
             }),
-            Command::Release { grant } => encode(&WireRequest::Release { grant: *grant }),
+            Command::Release { grant } => {
+                self.held.remove(grant);
+                encode(&WireRequest::Release { grant: *grant })
+            }
         };
         let line = match encoded {
             Ok(line) => line,
@@ -807,11 +921,8 @@ impl Connection {
             }
         };
         match command {
-            Command::Acquire { events, .. } => {
-                self.waiting.insert(self.next_req, events);
-            }
             Command::Plan { reply, .. } => self.plans.push_back(reply),
-            Command::Report { .. } | Command::Release { .. } => {}
+            Command::Acquire { .. } | Command::Report { .. } | Command::Release { .. } => {}
         }
         Some(line)
     }
@@ -831,10 +942,12 @@ impl Connection {
                 position,
                 reason,
             } => {
-                if let Some(events) = self.waiting.get(&req) {
+                if let Some(waiter) = self.waiting.get(&req) {
                     // If the waiter is gone, the entry stays until the grant
                     // arrives, which is then released.
-                    _ = events.send(AcquireEvent::Queued { position, reason });
+                    _ = waiter
+                        .events
+                        .send(AcquireEvent::Queued { position, reason });
                 }
                 None
             }
@@ -844,16 +957,18 @@ impl Connection {
                 context,
                 units,
             } => {
-                let delivered = self.waiting.remove(&req).is_some_and(|events| {
-                    events
+                let delivered = self.waiting.remove(&req).is_some_and(|waiter| {
+                    waiter
+                        .events
                         .send(AcquireEvent::Granted {
                             grant,
-                            context,
+                            context: context.clone(),
                             units,
                         })
                         .is_ok()
                 });
                 if delivered {
+                    self.held.insert(grant, context);
                     None
                 } else {
                     // Nobody waits for this grant anymore (the run was
@@ -866,8 +981,8 @@ impl Connection {
                 kind,
                 message,
             } => {
-                if let Some(events) = self.waiting.remove(&req) {
-                    _ = events.send(AcquireEvent::Refused { kind, message });
+                if let Some(waiter) = self.waiting.remove(&req) {
+                    _ = waiter.events.send(AcquireEvent::Refused { kind, message });
                 }
                 None
             }
@@ -895,8 +1010,9 @@ impl Connection {
 
     /// Answers everything that waits, after the connection was lost.
     fn lose(&mut self) {
-        for (_, events) in self.waiting.drain() {
-            _ = events.send(AcquireEvent::Lost);
+        self.held.clear();
+        for (_, waiter) in self.waiting.drain() {
+            _ = waiter.events.send(AcquireEvent::Lost);
         }
         for reply in self.plans.drain(..) {
             _ = reply.send(None);
@@ -916,62 +1032,114 @@ impl Connection {
 /// Runs the connection until every client handle and grant is dropped.
 ///
 /// Closing the connection makes rationd release whatever grants are still
-/// held.
+/// held. When rationd closes it (it crashed and restarts), the task connects
+/// again to `socket` for up to `patience`, takes the held grants back and
+/// asks again for the waiting tests; commands sent meanwhile wait. Only if
+/// rationd does not come back is everything that waits answered as lost.
 #[cfg(unix)]
-async fn run_connection(stream: Stream, mut commands: mpsc::UnboundedReceiver<Command>) {
+async fn run_connection(
+    socket: std::path::PathBuf,
+    patience: Duration,
+    stream: Stream,
+    mut commands: mpsc::UnboundedReceiver<Command>,
+) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    let (read, mut write) = stream.into_split();
-    let mut lines = BufReader::new(read).lines();
     let mut connection = Connection::default();
-    let mut connected = true;
+    let mut current = stream;
+    let mut resumed = false;
     loop {
-        tokio::select! {
-            command = commands.recv() => {
-                let Some(command) = command else {
-                    break;
-                };
-                if !connected {
-                    Connection::reject(command);
-                    continue;
-                }
-                if let Some(line) = connection.encode_command(command)
-                    && let Err(error) = write.write_all(&line).await
-                {
+        let (read, mut write) = current.into_split();
+        let mut lines = BufReader::new(read).lines();
+        let mut lost = false;
+        if resumed {
+            for line in connection.resume() {
+                if let Err(error) = write.write_all(&line).await {
                     debug!("writing to rationd: {error}");
-                    connected = false;
-                    connection.lose();
+                    lost = true;
+                    break;
                 }
             }
-            line = lines.next_line(), if connected => {
-                match line {
-                    Ok(Some(line)) => {
-                        if let Some(reply) = connection.handle_line(&line)
-                            && let Err(error) = write.write_all(&reply).await
-                        {
-                            debug!("writing to rationd: {error}");
-                            connected = false;
-                            connection.lose();
-                        }
-                    }
-                    Ok(None) => {
-                        debug!("rationd closed the connection");
-                        connected = false;
-                        connection.lose();
-                    }
-                    Err(error) => {
-                        debug!("reading from rationd: {error}");
-                        connected = false;
-                        connection.lose();
+        }
+        while !lost {
+            tokio::select! {
+                command = commands.recv() => {
+                    let Some(command) = command else {
+                        return;
+                    };
+                    if let Some(line) = connection.encode_command(command)
+                        && let Err(error) = write.write_all(&line).await
+                    {
+                        debug!("writing to rationd: {error}");
+                        lost = true;
                     }
                 }
+                line = lines.next_line() => {
+                    match line {
+                        Ok(Some(line)) => {
+                            if let Some(reply) = connection.handle_line(&line)
+                                && let Err(error) = write.write_all(&reply).await
+                            {
+                                debug!("writing to rationd: {error}");
+                                lost = true;
+                            }
+                        }
+                        Ok(None) => {
+                            debug!("rationd closed the connection");
+                            lost = true;
+                        }
+                        Err(error) => {
+                            debug!("reading from rationd: {error}");
+                            lost = true;
+                        }
+                    }
+                }
+            }
+        }
+        match reconnect(&socket, patience).await {
+            Some(stream) => {
+                debug!("reconnected to rationd");
+                current = stream;
+                resumed = true;
+            }
+            None => {
+                connection.lose();
+                while let Some(command) = commands.recv().await {
+                    Connection::reject(command);
+                }
+                return;
             }
         }
     }
 }
 
+/// Connects to rationd again after it closed the connection, trying for up
+/// to `patience`.
+#[cfg(unix)]
+async fn reconnect(socket: &std::path::Path, patience: Duration) -> Option<Stream> {
+    let started = Instant::now();
+    let mut pause = Duration::from_millis(100);
+    loop {
+        match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake(socket)).await {
+            Ok(Ok(stream)) => return Some(stream),
+            Ok(Err(error)) => debug!("reconnecting to rationd: {error}"),
+            Err(_elapsed) => debug!("reconnecting to rationd: no handshake reply"),
+        }
+        if started.elapsed() >= patience {
+            return None;
+        }
+        tokio::time::sleep(pause).await;
+        pause = pause.saturating_mul(2).min(RECONNECT_PAUSE_MAX);
+    }
+}
+
 #[cfg(not(unix))]
-async fn run_connection(stream: Stream, _commands: mpsc::UnboundedReceiver<Command>) {
+async fn run_connection(
+    _socket: std::path::PathBuf,
+    _patience: Duration,
+    stream: Stream,
+    _commands: mpsc::UnboundedReceiver<Command>,
+) {
     match stream {}
 }
 
@@ -1307,17 +1475,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn after_a_lost_connection_waiting_tests_ask_again_and_grants_are_taken_back() {
+        let (_dir, path, listener) = socket();
+        let server = tokio::spawn(async move {
+            let mut first = FakeRationd::accept(&listener, PROTOCOL_VERSION).await;
+            let acquire = first.receive().await;
+            assert_eq!(acquire["type"], "acquire");
+            assert_eq!(acquire.get("queued_since_ms"), None);
+            first
+                .send(json!({ "type": "queued", "req": acquire["req"], "position": 3, "reason": "cpu" }))
+                .await;
+            // rationd crashes
+            drop(first);
+            let mut second = FakeRationd::accept(&listener, PROTOCOL_VERSION).await;
+            let again = second.receive().await;
+            assert_eq!(again["type"], "acquire");
+            assert_eq!(again["key"]["test"], "a");
+            assert!(
+                again["queued_since_ms"].as_i64().is_some(),
+                "asked again in its place: {again}"
+            );
+            second
+                .send(json!({ "type": "granted", "req": again["req"], "grant": 7, "context": "inner" }))
+                .await;
+            // and again, while the test runs
+            drop(second);
+            let mut third = FakeRationd::accept(&listener, PROTOCOL_VERSION).await;
+            let reattach = third.receive().await;
+            assert_eq!(
+                reattach,
+                json!({ "type": "reattach", "grant": 7, "context": "inner" })
+            );
+            third.send(json!({ "type": "ok" })).await;
+            let release = third.receive().await;
+            assert_eq!(release, json!({ "type": "release", "grant": 7 }));
+        });
+        let client = RationClient::connect_at(&path, "/repo/.git".to_owned(), None)
+            .await
+            .expect("connected");
+        let grant = granted(client.acquire(request(&client, "a")).await);
+        assert_eq!(grant.context(), "inner");
+        // Released once the third connection is up and the grant is back.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(grant);
+        server.await.expect("server checks passed");
+    }
+
+    #[tokio::test]
     async fn a_lost_connection_ends_admission_for_the_run() {
         let (_dir, path, listener) = socket();
         let server = tokio::spawn(async move {
             let mut server = FakeRationd::accept(&listener, PROTOCOL_VERSION).await;
             let acquire = server.receive().await;
             assert_eq!(acquire["type"], "acquire");
-            // Dropping the server closes the connection.
+            // Dropping the server closes the connection, and rationd does
+            // not come back.
         });
-        let client = RationClient::connect_at(&path, "/repo/.git".to_owned(), None)
-            .await
-            .expect("connected");
+        let client =
+            RationClient::connect_with(&path, "/repo/.git".to_owned(), None, Duration::ZERO)
+                .await
+                .expect("connected");
         assert!(matches!(
             client.acquire(request(&client, "a")).await,
             Acquired::RunWithout
@@ -1417,6 +1634,7 @@ mod tests {
             context: None,
             label: "l",
             default_cost: Some(&cost),
+            queued_since_ms: None,
         })
         .expect("encodable");
         let value: Value = serde_json::from_slice(&line).expect("valid JSON");
