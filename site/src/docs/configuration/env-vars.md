@@ -51,6 +51,18 @@ Nextest reads some of its command-line options as environment variables. In all 
 
 </div>
 
+Nextest also reads the following environment variables to decide whether to [use a pager](../user-config/pager.md#environment-variables). The `--no-pager` option overrides both of them.
+
+<div class="compact" markdown>
+
+`NEXTEST_PAGER`
+: <!-- md:version 0.9.155 --> The pager to use; set to `cat` or an empty string to turn off paging
+
+`AI_AGENT`
+: <!-- md:version 0.9.155 --> If set to a non-empty value, turns off paging unless `NEXTEST_PAGER` is set
+
+</div>
+
 Nextest also reads the following environment variables to emulate Cargo's behavior.
 
 <div class="compact" markdown>
@@ -262,6 +274,7 @@ Nextest includes the following paths:
 - The Cargo artifact directory, such as `target/debug`, followed by the `deps` directory, such as `target/debug/deps`. The combination of the two enables support for `dylib` dependencies and rustc compiler plugins.
 
     The *Cargo artifact directory* is where final artifacts like binaries and dynamic libraries are uplifted to. It lives under the *target directory*, as distinct from the *build directory*, where intermediate artifacts are placed. (The target and build directories are the same unless [`build.build-dir`](https://doc.rust-lang.org/cargo/reference/config.html#buildbuild-dir) is configured.) Note that under Cargo's [build directory layout v2](https://blog.rust-lang.org/2026/03/13/call-for-testing-build-dir-layout-v2/) there is no `deps` directory (all dynamic libraries are present in the artifact directory).
+
 - <!-- md:version 0.9.72 --> The rustc sysroot library path, to enable proc-macro tests and binaries compiled with `-C prefer-dynamic` to work.
 
 ## Altering the environment within tests

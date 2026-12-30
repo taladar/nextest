@@ -4,33 +4,21 @@
     --md-primary-fg-color--dark: #045;
 }
 
-body {
-    background-color: var(--md-primary-fg-color);
+.md-header .md-logo {
+    color: var(--nextest-teal);
 }
 
-.md-container {
-    background-color: var(--md-default-bg-color);
+.md-tabs__item--active {
+    border-bottom-color: var(--nextest-teal);
 }
 
-.md-header {
-    background: color-mix(in srgb, var(--md-primary-fg-color) 85%, transparent);
-    backdrop-filter: blur(10px);
-    -webkit-backdrop-filter: blur(10px);
+.md-tabs__item--active .md-tabs__link {
+    color: var(--nextest-teal);
 }
 
-.md-header::after {
-    content: "";
-    position: absolute;
-    top: 100%;
-    left: 0;
-    right: 0;
-    height: 1rem;
-    background: linear-gradient(
-        to bottom,
-        color-mix(in srgb, var(--md-primary-fg-color) 30%, transparent),
-        transparent
-    );
-    pointer-events: none;
+.md-nav--primary .md-nav__item .md-nav__link--active {
+    color: var(--nextest-teal);
+    background: color-mix(in srgb, var(--nextest-teal) 12%, transparent);
 }
 
 .md-status--experimental::after {
@@ -40,10 +28,6 @@ body {
 
 .md-typeset .admonition.experimental,
 .md-typeset details.experimental {
-    border-color: rgb(43, 155, 70);
-}
-.md-typeset .experimental > .admonition-title,
-.md-typeset .experimental > summary {
     background-color: rgba(43, 155, 70, 0.1);
 }
 .md-typeset .experimental > .admonition-title::before,
@@ -89,6 +73,9 @@ body {
 
     --md-accent-fg-color: hsl(350, 45%, 40%);
     --md-typeset-a-color: hsl(192, 29%, 40%);
+
+    --nextest-teal: #045;
+    --nextest-hero-glow: rgba(0, 110, 140, 0.2);
 }
 
 /* Custom colors for dark output */
@@ -133,6 +120,9 @@ body {
     --md-accent-fg-color: hsl(350, 45%, 60%);
     --md-typeset-color: hsl(330, 20%, 90%);
     --md-typeset-a-color: hsl(192, 29%, 60%);
+
+    --nextest-teal: hsl(192, 45%, 62%);
+    --nextest-hero-glow: rgba(0, 110, 140, 0.5);
 }
 
 /* Override BrightBlack to use a faded gray instead of text-shadow. */
@@ -186,14 +176,9 @@ body {
     }
 }
 
-.md-typeset h1,
-.md-typeset h2,
-.md-typeset h3,
-.md-typeset h4,
-.md-typeset h5,
-.md-typeset h6 {
-    font-weight: 325;
-    font-feature-settings: "ss01", "ss03", "cv11";
+.md-typeset :is(h1, h2, h3, h4, h5, h6) {
+    font-family: "Figtree", var(--md-text-font);
+    font-feature-settings: normal;
 }
 
 .md-typeset h1 > code,
@@ -205,23 +190,42 @@ body {
     font-weight: 450;
 }
 
+/*
+ * Larger headings are lighter to give the site an airy look. Smaller headings
+ * are heavier so that they stand out from the body text.
+ */
 .md-typeset h1 {
-    letter-spacing: -0.041em;
+    font-size: 2.2em;
+    font-weight: 300;
+    letter-spacing: -0.02em;
 }
 
 .md-typeset h2 {
-    letter-spacing: -0.03em;
+    font-size: 1.65em;
+    font-weight: 325;
+    letter-spacing: -0.012em;
 }
 
 .md-typeset h3 {
-    letter-spacing: -0.028em;
+    font-weight: 400;
+    letter-spacing: -0.008em;
 }
 
-/* Indent for sidebar entries with hidden icons (sidebar_icon: false),
-   matching the icon width + flex gap. Margin is outside the clickable
-   area, unlike a spacer element inside the link. */
+.md-typeset :is(h4, h5, h6) {
+    font-weight: 500;
+}
+
+/*
+ * Sidebar entries with hidden icons are indented to line up with entries that
+ * show one. The indent is padding rather than margin, so that the click target
+ * covers the full width.
+ */
 .md-nav__link--icon-hidden {
-    margin-left: calc(1.3em + 0.4rem);
+    /*
+     * This is the theme's 0.8rem link padding, plus the 1.3em icon and the
+     * 0.6rem gap after it.
+     */
+    padding-left: calc(0.8rem + 1.3em + 0.6rem);
 }
 
 /* hide the latest tag because it always gets truncated -- ideally we can fetch get.nexte.st */
@@ -261,11 +265,53 @@ body {
     display: flow;
 }
 
+/* --- Links --- */
+
+.md-typeset a:not(.md-button, .headerlink) {
+    text-decoration-color: color-mix(in srgb, currentcolor 35%, transparent);
+    text-decoration-thickness: 1px;
+    text-underline-offset: 0.2em;
+}
+
+.md-typeset a:not(.md-button, .headerlink):is(:hover, :focus-visible) {
+    text-decoration-color: currentcolor;
+}
+
+/*
+ * Links that start with an icon have a space after the icon, and an underline
+ * would cover that space too.
+ */
+.md-typeset a:has(> .twemoji:first-child):not(.md-button) {
+    text-decoration: none;
+}
+
 /* --- Hero section (home page) --- */
 
+/*
+ * The glow is on the body rather than on the hero so that it also shows behind
+ * the header and tabs.
+ */
+body:has(.mdx-hero) {
+    background: radial-gradient(
+            ellipse 75% 100% at 50% 0%,
+            var(--nextest-hero-glow),
+            transparent
+        )
+        top / 100% 36rem no-repeat var(--md-default-bg-color);
+}
+
+/*
+ * The theme hides the tabs once the page is scrolled, and the header needs its
+ * background back then to cover the content below it.
+ */
+body:has(.mdx-hero):has(.md-tabs:not([hidden])) .md-header {
+    background: none;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+}
+
 .mdx-hero {
-    background: var(--md-primary-fg-color);
-    padding: 4rem 1rem;
+    padding: 4rem 1rem 2rem;
 }
 
 .mdx-hero__content {
@@ -275,21 +321,22 @@ body {
 }
 
 .mdx-hero__content h1 {
-    color: var(--md-primary-bg-color);
-    font-size: 2.5rem;
+    color: var(--md-default-fg-color);
+    font-size: 2.75rem;
     margin: 0 0 1rem;
     line-height: 1.15;
-    letter-spacing: -0.04em;
+    letter-spacing: -0.025em;
+    text-wrap: balance;
 }
 
 .mdx-hero__content p {
-    color: hsla(0, 0%, 100%, 0.75);
+    color: var(--md-default-fg-color--light);
     font-size: 1.2rem;
     line-height: 1.6;
 }
 
 .mdx-hero__content code {
-    background: hsla(0, 0%, 100%, 0.15);
+    background: var(--md-code-bg-color);
     color: inherit;
 }
 
@@ -301,27 +348,120 @@ body {
     flex-wrap: wrap;
 }
 
-.mdx-hero .md-typeset .md-button {
-    color: var(--md-primary-bg-color);
-    border-color: var(--md-primary-bg-color);
+.mdx-hero .md-typeset .md-button:not(.md-button--primary) {
+    color: var(--md-default-fg-color);
+    background-color: var(--md-default-fg-color--lightest);
 }
 
-.mdx-hero .md-typeset .md-button:hover,
-.mdx-hero .md-typeset .md-button:focus {
-    background-color: hsla(0, 0%, 100%, 0.1);
-    border-color: var(--md-primary-bg-color);
+.mdx-hero .md-typeset .md-button:not(.md-button--primary):is(:hover, :focus) {
+    background-color: var(--md-default-fg-color--lighter);
 }
 
 .mdx-hero .md-typeset .md-button--primary {
-    background-color: var(--md-primary-bg-color);
-    color: var(--md-primary-fg-color);
-    border-color: var(--md-primary-bg-color);
+    color: #fff;
+    background-color: #06677f;
 }
 
-.mdx-hero .md-typeset .md-button--primary:hover,
-.mdx-hero .md-typeset .md-button--primary:focus {
-    background-color: hsla(0, 0%, 100%, 0.85);
-    border-color: hsla(0, 0%, 100%, 0.85);
+.mdx-hero .md-typeset .md-button--primary:is(:hover, :focus) {
+    background-color: #045;
+}
+
+.mdx-hero__install.tabbed-set {
+    max-width: 32rem;
+    margin: 1.5rem auto 0;
+    text-align: left;
+}
+
+.mdx-hero .md-typeset .mdx-hero__install .tabbed-labels > label {
+    color: var(--md-default-fg-color--light);
+    font-size: 0.75rem;
+}
+
+.mdx-hero .md-typeset .mdx-hero__install .tabbed-labels > label > svg {
+    width: 1.1em;
+    height: 1.1em;
+    fill: currentColor;
+    vertical-align: -0.2em;
+}
+
+.mdx-hero .md-typeset .mdx-hero__install .tabbed-labels > label:hover,
+.mdx-hero .md-typeset .mdx-hero__install > input:checked:nth-child(1) ~ .tabbed-labels > :nth-child(1),
+.mdx-hero .md-typeset .mdx-hero__install > input:checked:nth-child(2) ~ .tabbed-labels > :nth-child(2) {
+    color: var(--nextest-teal);
+}
+
+.mdx-hero .md-typeset .mdx-hero__install .tabbed-labels::before {
+    background: var(--nextest-teal);
+}
+
+.mdx-hero__command {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    background: color-mix(in srgb, var(--md-default-bg-color) 65%, transparent);
+    box-shadow: 0 0 0 1px inset var(--md-default-fg-color--lightest);
+    border-radius: 0.2rem;
+    padding: 0.6rem 0.5rem 0.6rem 0.9rem;
+}
+
+.mdx-hero .md-typeset .mdx-hero__command code {
+    flex: 1;
+    min-width: 0;
+    overflow-x: auto;
+    white-space: nowrap;
+    background: none;
+    padding: 0;
+    font-size: 0.8rem;
+    color: var(--md-code-fg-color);
+}
+
+.mdx-hero__copy {
+    flex: none;
+    display: flex;
+    padding: 0.2rem;
+    border-radius: 0.1rem;
+    color: var(--md-default-fg-color--light);
+    cursor: pointer;
+}
+
+.mdx-hero__copy:hover,
+.mdx-hero__copy:focus-visible {
+    color: var(--nextest-teal);
+    background: var(--md-default-fg-color--lightest);
+}
+
+.mdx-hero__copy svg {
+    width: 1rem;
+    height: 1rem;
+    fill: currentColor;
+}
+
+.mdx-hero .md-typeset p.mdx-hero__other {
+    font-size: 0.8rem;
+    margin: 0.6rem 0 0;
+}
+
+.mdx-hero .md-typeset p.mdx-hero__other a {
+    color: var(--nextest-teal);
+}
+
+@media only screen and (max-width: 480px) {
+    .mdx-hero__content h1 {
+        font-size: 2.25rem;
+    }
+
+    .mdx-hero .md-typeset .mdx-hero__install .tabbed-labels > label {
+        font-size: 0.65rem;
+        padding-left: 0.5em;
+        padding-right: 0.5em;
+    }
+
+    .mdx-hero .md-typeset .mdx-hero__command code {
+        white-space: normal;
+        overflow-wrap: normal;
+        word-break: normal;
+        font-size: 0.7rem;
+    }
 }
 
 /* --- Cover image (feature card) --- */

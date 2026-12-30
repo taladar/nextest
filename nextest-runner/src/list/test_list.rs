@@ -6,7 +6,7 @@ use crate::{
     cargo_config::EnvironmentMap,
     config::{
         core::EvaluatableProfile,
-        overrides::{ListSettings, TestSettings, group_membership::PrecomputedGroupMembership},
+        overrides::{ListSettings, PrecomputedGroupMembership, TestSettings},
         scripts::{ScriptCommandEnvMap, WrapperScriptConfig, WrapperScriptTargetRunner},
     },
     double_spawn::DoubleSpawnInfo,
@@ -250,6 +250,10 @@ pub struct TestList<'g> {
 }
 
 impl<'g> TestList<'g> {
+    /// The JSON schema for the output of `cargo nextest list --message-format
+    /// json`.
+    pub const SCHEMA: &'static str = include_str!("../../jsonschemas/test-list.json");
+
     /// Creates a new test list by running the given command and applying the specified filter.
     #[expect(clippy::too_many_arguments)]
     pub fn new<I>(

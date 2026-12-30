@@ -9,8 +9,8 @@ use crate::{
     output::OutputContext,
 };
 use camino::{Utf8Path, Utf8PathBuf};
-use chrono::Utc;
 use clap::{Args, Subcommand, ValueEnum};
+use jiff::Timestamp;
 use nextest_runner::{
     helpers::ThemeCharacters,
     pager::PagedOutput,
@@ -124,7 +124,7 @@ impl InfoOpts {
         let display = run.display_detailed(
             snapshot.run_id_index(),
             &replayability,
-            Utc::now(),
+            Timestamp::now(),
             styles,
             theme_characters,
             redactor,
@@ -157,7 +157,7 @@ impl InfoOpts {
         let display = run_info.display_detailed(
             &run_id_index,
             &replayability,
-            Utc::now(),
+            Timestamp::now(),
             styles,
             theme_characters,
             redactor,
@@ -522,7 +522,8 @@ impl StoreCommand {
             theme_characters.use_unicode();
         }
 
-        let (pager_setting, paginate) = early_args.resolve_pager(&user_config.ui);
+        let (pager_setting, paginate) =
+            early_args.resolve_pager(&user_config.ui.pager, user_config.ui.paginate);
         let mut paged_output =
             PagedOutput::request_pager(&pager_setting, paginate, &user_config.ui.streampager);
 

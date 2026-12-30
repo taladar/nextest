@@ -14,10 +14,12 @@ pub use expression::{
     BinaryQuery, CompiledExpr, EvalContext, Filterset, FiltersetKind, FiltersetLeaf, GroupLookup,
     KnownGroups, NameMatcher, ParseContext, TestQuery,
 };
-pub use parsing::ParsedExpr;
+pub use parsing::{
+    AndOperator, DifferenceOperator, GenericGlob, NotOperator, OrOperator, ParsedExpr, ParsedLeaf,
+};
 
 /// The canonical filterset DSL reference.
 ///
 /// This is used by the CLI to render `cargo nextest help filterset`. The
-/// nextest website also renders it via an `<!-- include -->` snippet.
+/// nextest website also renders it via a `pymdownx.snippets` include.
 pub const FILTERSET_REFERENCE_MD: &str = include_str!("../reference.md");

@@ -15,8 +15,8 @@ use std::fmt;
 /// instead. Without this setting, a test without history costs what its
 /// binary's other tests cost, else rationd's configured default.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-#[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
-#[cfg_attr(feature = "config-schema", schemars(deny_unknown_fields))]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "json-schema", schemars(deny_unknown_fields))]
 #[serde(rename_all = "kebab-case")]
 pub struct RationCostConfig {
     /// CPU cores. Defaults to the test's `threads-required`.
@@ -24,14 +24,14 @@ pub struct RationCostConfig {
     pub cpu: Option<f64>,
     /// Anonymous memory, for example `"4GiB"`.
     #[serde(default)]
-    #[cfg_attr(feature = "config-schema", schemars(with = "Option<String>"))]
+    #[cfg_attr(feature = "json-schema", schemars(with = "Option<String>"))]
     pub mem: Option<ByteSize>,
     /// The share of the GPU, from 0 to 1.
     #[serde(default)]
     pub gpu: Option<f64>,
     /// GPU memory, for example `"2GiB"`.
     #[serde(default)]
-    #[cfg_attr(feature = "config-schema", schemars(with = "Option<String>"))]
+    #[cfg_attr(feature = "json-schema", schemars(with = "Option<String>"))]
     pub vram: Option<ByteSize>,
 }
 
@@ -55,8 +55,8 @@ impl RationCostConfig {
 /// capacity, for example the number of test accounts on a grid, and enforces
 /// it across all clients on the machine.
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
-#[cfg_attr(feature = "config-schema", schemars(transparent))]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "json-schema", schemars(transparent))]
 pub struct RationClaim(String);
 
 impl RationClaim {

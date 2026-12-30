@@ -307,6 +307,7 @@ The `bench.slow-timeout` object accepts the same parameters as `slow-timeout`:
   ```
 
 When `max-fail` is exceeded:
+
 - **`terminate = "wait"`** (default): nextest stops scheduling new tests but waits for currently running tests to finish naturally.
 - **`terminate = "immediate"`** <!-- md:version 0.9.111 -->: nextest sends termination signals to running tests (respecting the grace period configured via `slow-timeout.terminate-after`).
 
@@ -467,6 +468,7 @@ All profile-level settings can be overridden:
 - `junit.store-success-output`
 - `junit.store-failure-output`
 - `junit.report-skipped`
+- `junit.flaky-fail-status`
 
 ## Test group configuration
 

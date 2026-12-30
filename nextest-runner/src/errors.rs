@@ -1007,6 +1007,20 @@ pub enum ToolConfigFileParseError {
     },
 }
 
+/// An error that occurred while parsing a pager command from a string.
+#[derive(Debug, Error)]
+pub enum PagerParseError {
+    /// The string was empty, or only had whitespace in it.
+    #[error("command string must not be empty")]
+    Empty,
+
+    /// The string couldn't be split into arguments.
+    ///
+    /// This can only happen if a quote wasn't closed.
+    #[error(transparent)]
+    Split(shell_words::ParseError),
+}
+
 /// Errors that can occur while loading user config.
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -1857,6 +1871,18 @@ pub enum ArchiveExtractError {
     #[error("error writing file `{path}` to disk")]
     WriteFile {
         /// The path that we couldn't write out.
+        path: Utf8PathBuf,
+
+        /// The error that occurred.
+        #[source]
+        error: std::io::Error,
+    },
+
+    /// An error occurred while creating a directory that Cargo exposes as
+    /// `CARGO_TARGET_TMPDIR`.
+    #[error("error creating `CARGO_TARGET_TMPDIR` directory `{path}`")]
+    CreateCargoTargetTmpdir {
+        /// The directory that couldn't be created.
         path: Utf8PathBuf,
 
         /// The error that occurred.

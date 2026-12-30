@@ -4,6 +4,7 @@
 //! UI-related user configuration.
 
 use crate::{
+    errors::PagerParseError,
     reporter::{MaxProgressRunning, ShowProgress},
     user_config::helpers::resolve_ui_setting,
 };
@@ -11,13 +12,13 @@ use serde::{
     Deserialize, Deserializer,
     de::{self, Unexpected},
 };
-use std::{collections::BTreeMap, fmt, process::Command};
+use std::{collections::BTreeMap, fmt, process::Command, str::FromStr};
 use target_spec::{Platform, TargetSpec};
 
 /// Display, progress, and pager settings.
 #[derive(Clone, Debug, Default, Deserialize)]
-#[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
-#[cfg_attr(feature = "config-schema", schemars(deny_unknown_fields))]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "json-schema", schemars(deny_unknown_fields))]
 #[serde(rename_all = "kebab-case")]
 pub(in crate::user_config) struct DeserializedUiConfig {
     /// Style of progress display shown during test runs.
@@ -91,8 +92,8 @@ pub(crate) struct DefaultUiConfig {
 /// Each field has the same meaning as in the `[ui]` table. Only the fields
 /// actually set here are substituted on matching platforms.
 #[derive(Clone, Debug, Default, Deserialize)]
-#[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
-#[cfg_attr(feature = "config-schema", schemars(deny_unknown_fields))]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "json-schema", schemars(deny_unknown_fields))]
 #[serde(rename_all = "kebab-case")]
 pub(in crate::user_config) struct DeserializedUiOverrideData {
     /// Style of progress display shown during test runs.
@@ -337,7 +338,7 @@ impl UiConfig {
 
 /// Style of progress display shown during test runs.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
-#[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum UiShowProgress {
     /// Picks a display based on terminal capabilities: a progress bar in
@@ -375,7 +376,7 @@ impl From<UiShowProgress> for ShowProgress {
 
 /// When to send output through the pager.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
-#[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum PaginateSetting {
     /// Pages output from supported commands when stdout is a terminal.
@@ -390,8 +391,8 @@ pub const BUILTIN_PAGER_NAME: &str = ":builtin";
 
 /// Settings for nextest's builtin pager (active when `pager = ":builtin"`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
-#[cfg_attr(feature = "config-schema", schemars(deny_unknown_fields))]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "json-schema", schemars(deny_unknown_fields))]
 #[serde(rename_all = "kebab-case")]
 pub(in crate::user_config) struct DeserializedStreampagerConfig {
     /// How the builtin pager uses the alternate screen and when it exits.
@@ -455,7 +456,7 @@ impl StreampagerConfig {
 
 /// How the builtin pager uses the alternate screen and when it exits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum StreampagerInterface {
     /// Exits immediately if the output fits on one page; otherwise switches
@@ -471,7 +472,7 @@ pub enum StreampagerInterface {
 
 /// How long lines are wrapped in the builtin pager.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[cfg_attr(feature = "config-schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum StreampagerWrapping {
     /// Disables wrapping; long lines extend off-screen and can be scrolled
@@ -520,13 +521,28 @@ impl CommandNameAndArgs {
     }
 }
 
+impl FromStr for CommandNameAndArgs {
+    type Err = PagerParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let command = shell_words::split(s).map_err(PagerParseError::Split)?;
+        if command.is_empty() {
+            return Err(PagerParseError::Empty);
+        }
+        Ok(Self {
+            command,
+            env: BTreeMap::new(),
+        })
+    }
+}
+
 impl<'de> Deserialize<'de> for CommandNameAndArgs {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_any(CommandNameAndArgsVisitor)
     }
 }
 
-#[cfg(feature = "config-schema")]
+#[cfg(feature = "json-schema")]
 impl schemars::JsonSchema for CommandNameAndArgs {
     fn schema_name() -> std::borrow::Cow<'static, str> {
         "CommandNameAndArgs".into()
@@ -583,14 +599,7 @@ impl<'de> de::Visitor<'de> for CommandNameAndArgsVisitor {
     }
 
     fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-        let command: Vec<String> = shell_words::split(v).map_err(de::Error::custom)?;
-        if command.is_empty() {
-            return Err(de::Error::custom("command string must not be empty"));
-        }
-        Ok(CommandNameAndArgs {
-            command,
-            env: BTreeMap::new(),
-        })
+        v.parse().map_err(de::Error::custom)
     }
 
     fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
@@ -638,6 +647,18 @@ pub enum PagerSetting {
     External(CommandNameAndArgs),
 }
 
+impl FromStr for PagerSetting {
+    type Err = PagerParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        // Check for the special ":builtin" value.
+        if s == BUILTIN_PAGER_NAME {
+            return Ok(Self::Builtin);
+        }
+        s.parse().map(Self::External)
+    }
+}
+
 // Only used in unit tests -- in regular code, the default is looked up via
 // default-user-config.toml.
 #[cfg(test)]
@@ -658,7 +679,7 @@ impl<'de> Deserialize<'de> for PagerSetting {
     }
 }
 
-#[cfg(feature = "config-schema")]
+#[cfg(feature = "json-schema")]
 impl schemars::JsonSchema for PagerSetting {
     fn schema_name() -> std::borrow::Cow<'static, str> {
         "PagerSetting".into()
@@ -692,12 +713,7 @@ impl<'de> de::Visitor<'de> for PagerSettingVisitor {
     }
 
     fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-        // Check for the special ":builtin" value.
-        if v == BUILTIN_PAGER_NAME {
-            return Ok(PagerSetting::Builtin);
-        }
-        let cmd = CommandNameAndArgsVisitor.visit_str(v)?;
-        Ok(PagerSetting::External(cmd))
+        v.parse().map_err(de::Error::custom)
     }
 
     fn visit_seq<A: de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {

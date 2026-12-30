@@ -100,6 +100,11 @@ archive.include = [
 - `on-missing` — What to do if `path` is missing. One of `"warn"` (default), `"ignore"`, or
   `"error"`.
 
+Archives only contain regular files and directories. If `path` is a symbolic link, it is archived as
+the file or directory it points to. Within an included directory, a symbolic link to a file is
+archived as that file, and a symbolic link to a directory is skipped with a warning, so that
+extracting the archive doesn't put a real directory where a tool such as Cargo expects a link.
+
 > NOTE: The following features are not currently supported:
 >
 > - Excluding subdirectories ([#1456]).
@@ -119,6 +124,10 @@ archive.include = [
 By default, archives are extracted to a temporary directory, and nextest remaps paths to use the new
 target directory. To specify the directory archives should be extracted to, use the `--extract-to`
 option.
+
+<!-- md:version 0.9.155 --> By default, archives don't include the contents of [`CARGO_TARGET_TMPDIR`][cargo-target-tmpdir]. Nextest creates this directory when it extracts an archive. Tests that use this environment variable don't have relocatable target directories. For more, see [_Making tests relocatable_](#making-tests-relocatable).
+
+[cargo-target-tmpdir]: https://doc.rust-lang.org/cargo/reference/environment-variables.html#environment-variables-cargo-sets-for-crates
 
 ### Specifying a new location for the source code
 
@@ -208,15 +217,20 @@ Some tests may need to be modified to handle changes in the workspace and target
 
   If the workspace is remapped, nextest automatically sets `CARGO_MANIFEST_DIR` to the new location.
 
-- To obtain the path to a crate's executables, Cargo provides the [`CARGO_BIN_EXE_<name>`] option to integration tests and benchmarks at build time. To make tests relocatable, use one of the below environment variables _at runtime_:
+- To obtain the path to a crate's executables, Cargo provides the [`CARGO_BIN_EXE_<name>`][cargo-bin-exe] option to integration tests and benchmarks at build time. To make tests relocatable, use one of the below environment variables _at runtime_:
 
   - <!-- md:version 0.9.113 --> `NEXTEST_BIN_EXE_<name>`, with hyphens in the name replaced with underscores. (For example, to get the path to a binary named `my-program`, use `NEXTEST_BIN_EXE_my_program`.)
   
     Because some shells and [debuggers](../integrations/debuggers-tracers.md) drop [environment variables with hyphens in their names](https://unix.stackexchange.com/a/23714), the underscore form is recommended when possible.
+
   - `NEXTEST_BIN_EXE_<name>`, where hyphens in the name are preserved as-is.
   - <!-- md:version 0.9.130 --> `CARGO_BIN_EXE_<name>`, where hyphens in the name are preserved as-is. This matches `cargo test` in Rust 1.94 and above (though nextest sets this variable on all Rust versions).
 
-[`CARGO_BIN_EXE_<name>`]: https://doc.rust-lang.org/cargo/reference/environment-variables.html#environment-variables-cargo-sets-for-crates
+- <!-- md:version 0.9.155 --> The [`CARGO_TARGET_TMPDIR`][cargo-target-tmpdir] environment variable is only set at build time, so tests that use it don't have relocatable target directories. (If the target directory is at the same path on the target machine, tests that use this environment variable will work.)
+
+  To make tests relocatable, create a temporary directory at runtime instead.
+
+[cargo-bin-exe]: https://doc.rust-lang.org/cargo/reference/environment-variables.html#environment-variables-cargo-sets-for-crates
 
 ## Options and arguments for `cargo nextest archive`
 

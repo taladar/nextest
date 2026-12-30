@@ -35,7 +35,7 @@ use crate::{
     list::TestInstanceId,
     output_spec::{LiveSpec, RecordingSpec},
     record::{LoadOutput, OutputEventKind, ReplayHeader, ShortestRunIdPrefix},
-    redact::Redactor,
+    redact::{DisplayTimestamp, Redactor},
     reporter::{events::*, helpers::Styles, imp::ReporterOutput},
     run_mode::NextestRunMode,
     runner::StressCount,
@@ -261,7 +261,7 @@ impl<'a> DisplayReporter<'a> {
             writeln!(
                 writer,
                 "{}  status: {}",
-                header.started_at.format("%Y-%m-%d %H:%M:%S"),
+                DisplayTimestamp(header.started_at),
                 status_str.style(styles.count)
             )?;
 
@@ -1196,9 +1196,10 @@ impl<'a> DisplayReporterImpl<'a> {
                     // some of the unit futures are slow to respond.
                     writeln!(
                         writer,
-                        "{}: missing {} responses",
+                        "{}: missing {} {}",
                         "info".style(self.styles.skip),
-                        missing.style(self.styles.count)
+                        missing.style(self.styles.count),
+                        plural::responses_str(*missing),
                     )?;
                 }
 
@@ -2747,9 +2748,9 @@ mod tests {
             test_helpers::global_slot_assignment,
         },
         test_output::{ChildExecutionOutput, ChildOutput, ChildSplitOutput},
+        time::local_now,
     };
     use bytes::Bytes;
-    use chrono::Local;
     use nextest_metadata::{RustBinaryId, TestCaseName};
     use quick_junit::ReportUuid;
     use smol_str::SmolStr;
@@ -2904,7 +2905,7 @@ mod tests {
             },
             output: make_split_output(Some(ExecutionResult::Pass), "", ""),
             result: ExecutionResultDescription::Pass,
-            start_time: Local::now().into(),
+            start_time: local_now(),
             time_taken: Duration::from_secs(1),
             is_slow: false,
             delay_before_start: Duration::ZERO,
@@ -2930,7 +2931,7 @@ mod tests {
             },
             output: make_split_output(Some(result), "", ""),
             result: ExecutionResultDescription::from(result),
-            start_time: Local::now().into(),
+            start_time: local_now(),
             time_taken: Duration::from_secs(1),
             is_slow: false,
             delay_before_start: Duration::ZERO,
@@ -2979,7 +2980,7 @@ mod tests {
             // output is not relevant here.
             output: make_split_output(Some(fail_result_internal), "", ""),
             result: fail_result.clone(),
-            start_time: Local::now().into(),
+            start_time: local_now(),
             time_taken: Duration::from_secs(1),
             is_slow: false,
             delay_before_start: Duration::ZERO,
@@ -3000,7 +3001,7 @@ mod tests {
             // output is not relevant here.
             output: make_split_output(Some(fail_result_internal), "", ""),
             result: ExecutionResultDescription::Pass,
-            start_time: Local::now().into(),
+            start_time: local_now(),
             time_taken: Duration::from_secs(2),
             is_slow: false,
             delay_before_start: Duration::ZERO,
@@ -3144,7 +3145,7 @@ mod tests {
             },
             output: make_split_output(Some(pass_result_internal), "", ""),
             result: pass_result.clone(),
-            start_time: Local::now().into(),
+            start_time: local_now(),
             time_taken: Duration::from_secs(1),
             is_slow: false,
             delay_before_start: Duration::ZERO,
@@ -3159,7 +3160,7 @@ mod tests {
             },
             output: make_split_output(Some(leak_pass_result_internal), "", ""),
             result: leak_pass_result.clone(),
-            start_time: Local::now().into(),
+            start_time: local_now(),
             time_taken: Duration::from_secs(2),
             is_slow: false,
             delay_before_start: Duration::ZERO,
@@ -3174,7 +3175,7 @@ mod tests {
             },
             output: make_split_output(Some(timeout_pass_result_internal), "", ""),
             result: timeout_pass_result.clone(),
-            start_time: Local::now().into(),
+            start_time: local_now(),
             time_taken: Duration::from_secs(240),
             is_slow: false,
             delay_before_start: Duration::ZERO,
@@ -3190,7 +3191,7 @@ mod tests {
             },
             output: make_split_output(Some(pass_result_internal), "", ""),
             result: pass_result.clone(),
-            start_time: Local::now().into(),
+            start_time: local_now(),
             time_taken: Duration::from_secs(30),
             is_slow: true,
             delay_before_start: Duration::ZERO,
@@ -3205,7 +3206,7 @@ mod tests {
             },
             output: make_split_output(Some(leak_pass_result_internal), "", ""),
             result: leak_pass_result.clone(),
-            start_time: Local::now().into(),
+            start_time: local_now(),
             time_taken: Duration::from_secs(30),
             is_slow: true,
             delay_before_start: Duration::ZERO,
@@ -3220,7 +3221,7 @@ mod tests {
             },
             output: make_split_output(Some(timeout_pass_result_internal), "", ""),
             result: timeout_pass_result.clone(),
-            start_time: Local::now().into(),
+            start_time: local_now(),
             time_taken: Duration::from_secs(300),
             is_slow: true,
             delay_before_start: Duration::ZERO,
@@ -3236,7 +3237,7 @@ mod tests {
             },
             output: make_split_output(Some(fail_result_internal), "", ""),
             result: fail_result.clone(),
-            start_time: Local::now().into(),
+            start_time: local_now(),
             time_taken: Duration::from_secs(1),
             is_slow: false,
             delay_before_start: Duration::ZERO,
@@ -3250,7 +3251,7 @@ mod tests {
             },
             output: make_split_output(Some(pass_result_internal), "", ""),
             result: pass_result.clone(),
-            start_time: Local::now().into(),
+            start_time: local_now(),
             time_taken: Duration::from_secs(1),
             is_slow: false,
             delay_before_start: Duration::ZERO,
@@ -3266,7 +3267,7 @@ mod tests {
             },
             output: make_split_output(Some(fail_result_internal), "", ""),
             result: fail_result.clone(),
-            start_time: Local::now().into(),
+            start_time: local_now(),
             time_taken: Duration::from_secs(1),
             is_slow: false,
             delay_before_start: Duration::ZERO,
@@ -3281,7 +3282,7 @@ mod tests {
             },
             output: make_split_output(Some(fail_leak_result_internal), "", ""),
             result: fail_leak_result.clone(),
-            start_time: Local::now().into(),
+            start_time: local_now(),
             time_taken: Duration::from_secs(1),
             is_slow: false,
             delay_before_start: Duration::ZERO,
@@ -3296,7 +3297,7 @@ mod tests {
             },
             output: make_split_output(Some(exec_fail_result_internal), "", ""),
             result: exec_fail_result.clone(),
-            start_time: Local::now().into(),
+            start_time: local_now(),
             time_taken: Duration::from_secs(1),
             is_slow: false,
             delay_before_start: Duration::ZERO,
@@ -3311,7 +3312,7 @@ mod tests {
             },
             output: make_split_output(Some(leak_fail_result_internal), "", ""),
             result: leak_fail_result.clone(),
-            start_time: Local::now().into(),
+            start_time: local_now(),
             time_taken: Duration::from_secs(1),
             is_slow: false,
             delay_before_start: Duration::ZERO,
@@ -3326,7 +3327,7 @@ mod tests {
             },
             output: make_split_output(Some(timeout_fail_result_internal), "", ""),
             result: timeout_fail_result.clone(),
-            start_time: Local::now().into(),
+            start_time: local_now(),
             time_taken: Duration::from_secs(60),
             is_slow: false,
             delay_before_start: Duration::ZERO,
@@ -3341,7 +3342,7 @@ mod tests {
             },
             output: make_split_output(None, "", ""),
             result: abort_unix_result.clone(),
-            start_time: Local::now().into(),
+            start_time: local_now(),
             time_taken: Duration::from_secs(1),
             is_slow: false,
             delay_before_start: Duration::ZERO,
@@ -3356,7 +3357,7 @@ mod tests {
             },
             output: make_split_output(None, "", ""),
             result: abort_windows_result.clone(),
-            start_time: Local::now().into(),
+            start_time: local_now(),
             time_taken: Duration::from_secs(1),
             is_slow: false,
             delay_before_start: Duration::ZERO,
@@ -3372,7 +3373,7 @@ mod tests {
             },
             output: make_split_output(Some(fail_result_internal), "", ""),
             result: fail_result.clone(),
-            start_time: Local::now().into(),
+            start_time: local_now(),
             time_taken: Duration::from_secs(1),
             is_slow: false,
             delay_before_start: Duration::ZERO,
@@ -3387,7 +3388,7 @@ mod tests {
             },
             output: make_split_output(Some(fail_leak_result_internal), "", ""),
             result: fail_leak_result.clone(),
-            start_time: Local::now().into(),
+            start_time: local_now(),
             time_taken: Duration::from_secs(1),
             is_slow: false,
             delay_before_start: Duration::ZERO,
@@ -3402,7 +3403,7 @@ mod tests {
             },
             output: make_split_output(Some(leak_fail_result_internal), "", ""),
             result: leak_fail_result.clone(),
-            start_time: Local::now().into(),
+            start_time: local_now(),
             time_taken: Duration::from_secs(1),
             is_slow: false,
             delay_before_start: Duration::ZERO,
@@ -3417,7 +3418,7 @@ mod tests {
             },
             output: make_split_output(Some(timeout_fail_result_internal), "", ""),
             result: timeout_fail_result.clone(),
-            start_time: Local::now().into(),
+            start_time: local_now(),
             time_taken: Duration::from_secs(60),
             is_slow: false,
             delay_before_start: Duration::ZERO,
@@ -3616,11 +3617,11 @@ mod tests {
 
                 reporter
                     .write_event(&TestEvent {
-                        timestamp: Local::now().into(),
+                        timestamp: local_now(),
                         elapsed: Duration::ZERO,
                         kind: TestEventKind::RunFinished {
                             run_id,
-                            start_time: Local::now().into(),
+                            start_time: local_now(),
                             elapsed: Duration::from_secs(2),
                             run_stats: RunFinishedStats::Single(run_stats_success),
                             outstanding_not_seen: None,
@@ -3654,11 +3655,11 @@ mod tests {
 
                 reporter
                     .write_event(&TestEvent {
-                        timestamp: Local::now().into(),
+                        timestamp: local_now(),
                         elapsed: Duration::ZERO,
                         kind: TestEventKind::RunFinished {
                             run_id,
-                            start_time: Local::now().into(),
+                            start_time: local_now(),
                             elapsed: Duration::from_millis(15750),
                             run_stats: RunFinishedStats::Single(run_stats_mixed),
                             outstanding_not_seen: None,
@@ -3679,11 +3680,11 @@ mod tests {
 
                 reporter
                     .write_event(&TestEvent {
-                        timestamp: Local::now().into(),
+                        timestamp: local_now(),
                         elapsed: Duration::ZERO,
                         kind: TestEventKind::RunFinished {
                             run_id,
-                            start_time: Local::now().into(),
+                            start_time: local_now(),
                             elapsed: Duration::from_secs(120),
                             run_stats: RunFinishedStats::Stress(stress_stats_success),
                             outstanding_not_seen: None,
@@ -3707,11 +3708,11 @@ mod tests {
 
                 reporter
                     .write_event(&TestEvent {
-                        timestamp: Local::now().into(),
+                        timestamp: local_now(),
                         elapsed: Duration::ZERO,
                         kind: TestEventKind::RunFinished {
                             run_id,
-                            start_time: Local::now().into(),
+                            start_time: local_now(),
                             elapsed: Duration::from_millis(45250),
                             run_stats: RunFinishedStats::Stress(stress_stats_failed),
                             outstanding_not_seen: None,
@@ -3745,11 +3746,11 @@ mod tests {
 
                 reporter
                     .write_event(&TestEvent {
-                        timestamp: Local::now().into(),
+                        timestamp: local_now(),
                         elapsed: Duration::ZERO,
                         kind: TestEventKind::RunFinished {
                             run_id,
-                            start_time: Local::now().into(),
+                            start_time: local_now(),
                             elapsed: Duration::from_millis(100),
                             run_stats: RunFinishedStats::Single(run_stats_empty),
                             outstanding_not_seen: None,
@@ -3783,7 +3784,7 @@ mod tests {
                 // Info started event.
                 reporter
                     .write_event(&TestEvent {
-                        timestamp: Local::now().into(),
+                        timestamp: local_now(),
                         elapsed: Duration::ZERO,
                         kind: TestEventKind::InfoStarted {
                             total: 30,
@@ -3816,7 +3817,7 @@ mod tests {
                 // A basic setup script.
                 reporter
                     .write_event(&TestEvent {
-                        timestamp: Local::now().into(),
+                        timestamp: local_now(),
                         elapsed: Duration::ZERO,
                         kind: TestEventKind::InfoResponse {
                             index: 0,
@@ -3847,7 +3848,7 @@ mod tests {
                 // execution failure.
                 reporter
                     .write_event(&TestEvent {
-                        timestamp: Local::now().into(),
+                        timestamp: local_now(),
                         elapsed: Duration::ZERO,
                         kind: TestEventKind::InfoResponse {
                             index: 1,
@@ -3877,7 +3878,7 @@ mod tests {
                 // A setup script that's terminating and has multiple errors.
                 reporter
                     .write_event(&TestEvent {
-                        timestamp: Local::now().into(),
+                        timestamp: local_now(),
                         elapsed: Duration::ZERO,
                         kind: TestEventKind::InfoResponse {
                             index: 2,
@@ -3919,7 +3920,7 @@ mod tests {
                 // various cases).
                 reporter
                     .write_event(&TestEvent {
-                        timestamp: Local::now().into(),
+                        timestamp: local_now(),
                         elapsed: Duration::ZERO,
                         kind: TestEventKind::InfoResponse {
                             index: 3,
@@ -3955,7 +3956,7 @@ mod tests {
                 // A setup script that has exited.
                 reporter
                     .write_event(&TestEvent {
-                        timestamp: Local::now().into(),
+                        timestamp: local_now(),
                         elapsed: Duration::ZERO,
                         kind: TestEventKind::InfoResponse {
                             index: 4,
@@ -3988,7 +3989,7 @@ mod tests {
                 // A test is running.
                 reporter
                     .write_event(&TestEvent {
-                        timestamp: Local::now().into(),
+                        timestamp: local_now(),
                         elapsed: Duration::ZERO,
                         kind: TestEventKind::InfoResponse {
                             index: 5,
@@ -4017,7 +4018,7 @@ mod tests {
                 // A test is being terminated due to a timeout.
                 reporter
                     .write_event(&TestEvent {
-                        timestamp: Local::now().into(),
+                        timestamp: local_now(),
                         elapsed: Duration::ZERO,
                         kind: TestEventKind::InfoResponse {
                             index: 6,
@@ -4052,7 +4053,7 @@ mod tests {
                 // A test is exiting.
                 reporter
                     .write_event(&TestEvent {
-                        timestamp: Local::now().into(),
+                        timestamp: local_now(),
                         elapsed: Duration::ZERO,
                         kind: TestEventKind::InfoResponse {
                             index: 7,
@@ -4084,7 +4085,7 @@ mod tests {
                 // A test has exited.
                 reporter
                     .write_event(&TestEvent {
-                        timestamp: Local::now().into(),
+                        timestamp: local_now(),
                         elapsed: Duration::ZERO,
                         kind: TestEventKind::InfoResponse {
                             index: 8,
@@ -4122,7 +4123,7 @@ mod tests {
                 // Delay before next attempt.
                 reporter
                     .write_event(&TestEvent {
-                        timestamp: Local::now().into(),
+                        timestamp: local_now(),
                         elapsed: Duration::ZERO,
                         kind: TestEventKind::InfoResponse {
                             index: 9,
@@ -4165,7 +4166,7 @@ mod tests {
                 // A test that was aborted by a signal and leaked handles.
                 reporter
                     .write_event(&TestEvent {
-                        timestamp: Local::now().into(),
+                        timestamp: local_now(),
                         elapsed: Duration::ZERO,
                         kind: TestEventKind::InfoResponse {
                             index: 10,
@@ -4201,7 +4202,7 @@ mod tests {
 
                 reporter
                     .write_event(&TestEvent {
-                        timestamp: Local::now().into(),
+                        timestamp: local_now(),
                         elapsed: Duration::ZERO,
                         kind: TestEventKind::InfoFinished { missing: 2 },
                     })
@@ -4211,6 +4212,34 @@ mod tests {
         );
 
         insta::assert_snapshot!("info_response_output", out,);
+    }
+
+    #[test]
+    fn info_finished_pluralizes_missing_responses() {
+        for (missing, expected) in [
+            (0, None),
+            (1, Some("info: missing 1 response\n")),
+            (2, Some("info: missing 2 responses\n")),
+        ] {
+            let mut out = String::new();
+            with_reporter(
+                |mut reporter| {
+                    reporter
+                        .write_event(&TestEvent {
+                            timestamp: local_now(),
+                            elapsed: Duration::ZERO,
+                            kind: TestEventKind::InfoFinished { missing },
+                        })
+                        .unwrap();
+                },
+                &mut out,
+            );
+
+            match expected {
+                Some(line) => assert!(out.contains(line), "missing = {missing}: {out:?}"),
+                None => assert!(!out.contains("missing"), "missing = {missing}: {out:?}"),
+            }
+        }
     }
 
     #[test]
@@ -4233,7 +4262,7 @@ mod tests {
                 // Test a simple command.
                 reporter
                     .write_event(&TestEvent {
-                        timestamp: Local::now().into(),
+                        timestamp: local_now(),
                         elapsed: Duration::ZERO,
                         kind: TestEventKind::TestStarted {
                             stress_index: None,
@@ -4256,7 +4285,7 @@ mod tests {
                 // Test a command with arguments that need quoting.
                 reporter
                     .write_event(&TestEvent {
-                        timestamp: Local::now().into(),
+                        timestamp: local_now(),
                         elapsed: Duration::ZERO,
                         kind: TestEventKind::TestStarted {
                             stress_index: None,
@@ -4280,7 +4309,7 @@ mod tests {
                 // Test a command with special characters.
                 reporter
                     .write_event(&TestEvent {
-                        timestamp: Local::now().into(),
+                        timestamp: local_now(),
                         elapsed: Duration::ZERO,
                         kind: TestEventKind::TestStarted {
                             stress_index: None,
@@ -4303,7 +4332,7 @@ mod tests {
                 // Test a retry (attempt 2) - should show "TRY 2 START".
                 reporter
                     .write_event(&TestEvent {
-                        timestamp: Local::now().into(),
+                        timestamp: local_now(),
                         elapsed: Duration::ZERO,
                         kind: TestEventKind::TestRetryStarted {
                             stress_index: None,
@@ -4329,7 +4358,7 @@ mod tests {
                 // Test a retry (attempt 3) - should show "TRY 3 START".
                 reporter
                     .write_event(&TestEvent {
-                        timestamp: Local::now().into(),
+                        timestamp: local_now(),
                         elapsed: Duration::ZERO,
                         kind: TestEventKind::TestRetryStarted {
                             stress_index: None,
@@ -4402,7 +4431,7 @@ mod tests {
         // First attempt, single attempt total.
         reporter
             .write_event(&TestEvent {
-                timestamp: Local::now().into(),
+                timestamp: local_now(),
                 elapsed: Duration::ZERO,
                 kind: TestEventKind::TestSlow {
                     stress_index: None,
@@ -4423,7 +4452,7 @@ mod tests {
         // First attempt, multiple attempts total.
         reporter
             .write_event(&TestEvent {
-                timestamp: Local::now().into(),
+                timestamp: local_now(),
                 elapsed: Duration::ZERO,
                 kind: TestEventKind::TestSlow {
                     stress_index: None,
@@ -4444,7 +4473,7 @@ mod tests {
         // Second attempt.
         reporter
             .write_event(&TestEvent {
-                timestamp: Local::now().into(),
+                timestamp: local_now(),
                 elapsed: Duration::ZERO,
                 kind: TestEventKind::TestSlow {
                     stress_index: None,
@@ -4465,7 +4494,7 @@ mod tests {
         // Third attempt.
         reporter
             .write_event(&TestEvent {
-                timestamp: Local::now().into(),
+                timestamp: local_now(),
                 elapsed: Duration::ZERO,
                 kind: TestEventKind::TestSlow {
                     stress_index: None,
@@ -4490,7 +4519,7 @@ mod tests {
         // attempt.
         reporter
             .write_event(&TestEvent {
-                timestamp: Local::now().into(),
+                timestamp: local_now(),
                 elapsed: Duration::ZERO,
                 kind: TestEventKind::TestSlow {
                     stress_index: None,
@@ -4512,7 +4541,7 @@ mod tests {
         // required_status_level is Retry).
         reporter
             .write_event(&TestEvent {
-                timestamp: Local::now().into(),
+                timestamp: local_now(),
                 elapsed: Duration::ZERO,
                 kind: TestEventKind::TestSlow {
                     stress_index: None,
@@ -4533,7 +4562,7 @@ mod tests {
         // will_terminate on non-last retry (required_status_level is Retry).
         reporter
             .write_event(&TestEvent {
-                timestamp: Local::now().into(),
+                timestamp: local_now(),
                 elapsed: Duration::ZERO,
                 kind: TestEventKind::TestSlow {
                     stress_index: None,
@@ -4554,7 +4583,7 @@ mod tests {
         // will_terminate on last attempt (required_status_level is Fail).
         reporter
             .write_event(&TestEvent {
-                timestamp: Local::now().into(),
+                timestamp: local_now(),
                 elapsed: Duration::ZERO,
                 kind: TestEventKind::TestSlow {
                     stress_index: None,
@@ -4582,7 +4611,7 @@ mod tests {
         // Slow but not terminating.
         reporter
             .write_event(&TestEvent {
-                timestamp: Local::now().into(),
+                timestamp: local_now(),
                 elapsed: Duration::ZERO,
                 kind: TestEventKind::SetupScriptSlow {
                     stress_index: None,
@@ -4598,7 +4627,7 @@ mod tests {
         // Slow and about to be terminated.
         reporter
             .write_event(&TestEvent {
-                timestamp: Local::now().into(),
+                timestamp: local_now(),
                 elapsed: Duration::ZERO,
                 kind: TestEventKind::SetupScriptSlow {
                     stress_index: None,
@@ -4721,7 +4750,7 @@ mod tests {
                 |mut reporter| {
                     reporter
                         .write_event(&TestEvent {
-                            timestamp: Local::now().into(),
+                            timestamp: local_now(),
                             elapsed: Duration::ZERO,
                             kind,
                         })

@@ -21,13 +21,14 @@ use crate::{
     signal::{SignalHandler, SignalHandlerKind},
     target_runner::TargetRunner,
     test_output::CaptureStrategy,
+    time::local_now,
 };
 use async_scoped::TokioScope;
-use chrono::{DateTime, Local};
 use future_queue::{FutureQueueContext, StreamExt};
 use futures::{future::Fuse, prelude::*};
 use nextest_metadata::FilterMatch;
 use quick_junit::ReportUuid;
+use rfc3339_jiff::Rfc3339Timestamp;
 use semver::Version;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -400,7 +401,7 @@ impl TestRunnerBuilder {
         Ok(TestRunner {
             inner: TestRunnerInner {
                 run_id,
-                started_at: Local::now(),
+                started_at: local_now(),
                 profile,
                 test_list,
                 test_threads,
@@ -481,7 +482,7 @@ impl<'a> TestRunner<'a> {
     }
 
     /// Returns the timestamp when this test run was started.
-    pub fn started_at(&self) -> DateTime<Local> {
+    pub fn started_at(&self) -> Rfc3339Timestamp {
         self.inner.started_at
     }
 
@@ -578,7 +579,7 @@ impl<'a> TestRunner<'a> {
 #[derive(Debug)]
 struct TestRunnerInner<'a> {
     run_id: ReportUuid,
-    started_at: DateTime<Local>,
+    started_at: Rfc3339Timestamp,
     profile: &'a EvaluatableProfile<'a>,
     test_list: &'a TestList<'a>,
     test_threads: usize,

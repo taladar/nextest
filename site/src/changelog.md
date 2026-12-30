@@ -10,6 +10,69 @@ toc_depth: 1
 This page documents new features and bugfixes for cargo-nextest. Please see the [stability
 policy](https://nexte.st/docs/stability/) for how versioning works with cargo-nextest.
 
+## [0.9.155] - 2026-12-30
+
+### Added
+
+- To choose a [pager](https://nexte.st/docs/user-config/pager/) through the environment, set the new [`NEXTEST_PAGER`](https://nexte.st/docs/user-config/pager/#environment-variables) environment variable. It overrides the `pager` and `paginate` settings in user configuration. To turn off paging, set it to `cat` or to an empty string. ([#3798])
+
+### Changed
+
+- If the `AI_AGENT` environment variable is set to a non-empty value, nextest no longer uses a pager. Some coding agents run commands in a terminal but can't quit a pager, so commands like `cargo nextest --help` could hang. To use a pager anyway, set `NEXTEST_PAGER`. ([#3798])
+
+### Fixed
+
+- When extracting an [archive](https://nexte.st/docs/ci-features/archiving/), nextest now creates the directory that Cargo provides to tests as `CARGO_TARGET_TMPDIR`. Previously, tests that wrote to this directory could fail because it didn't exist. Thanks [erendirek](https://github.com/erendirek) for your first contribution! ([#3792])
+
+  `CARGO_TARGET_TMPDIR` is set at build time, so these tests still need the target directory to be at the same path on both machines. There is no runtime `NEXTEST_` alternative yet. For more information, see [_Making tests relocatable_](https://nexte.st/docs/ci-features/archiving/#making-tests-relocatable).
+
+- Nextest now matches Cargo's behavior in a few more cases involving [Cargo configuration](https://doc.rust-lang.org/cargo/reference/config.html):
+  - If several `--config` arguments set the same key, nextest now uses the last one. Previously, nextest used the first one, and always preferred `KEY=VALUE` arguments to files. ([#3786])
+  - A [target runner](https://nexte.st/docs/features/target-runners/) for the exact target triple now always takes precedence over one in a `target.'cfg(..)'` table. Previously, a `cfg()` runner was used if it was in a configuration source with higher precedence. ([#3787])
+  - Fixed a panic when `--config` overrode the value of an environment variable that was set with `relative = true` in a configuration file. The new value is now resolved against the current directory. Thanks [erendirek](https://github.com/erendirek)! ([#3785])
+- Warnings about the pager are now shown with `--help`. Previously, they were lost. ([#3796])
+
+[#3785]: https://github.com/nextest-rs/nextest/pull/3785
+[#3786]: https://github.com/nextest-rs/nextest/pull/3786
+[#3787]: https://github.com/nextest-rs/nextest/pull/3787
+[#3792]: https://github.com/nextest-rs/nextest/pull/3792
+[#3796]: https://github.com/nextest-rs/nextest/pull/3796
+[#3798]: https://github.com/nextest-rs/nextest/pull/3798
+
+## [0.9.154] - 2026-12-14
+
+### Added
+
+- Nextest now provides [JSON Schemas](https://nexte.st/docs/machine-readable/list/#json-schemas) for [machine-readable test and binary lists](https://nexte.st/docs/machine-readable/list/). To get the schemas for your version of nextest, run `cargo nextest self schema test-list` or `cargo nextest self schema binary-list`. ([#3756], [#3760])
+
+### Changed
+
+- When [archiving](https://nexte.st/docs/ci-features/archiving/) paths in [`archive.include`](https://nexte.st/docs/ci-features/archiving/#adding-extra-files-to-an-archive), nextest now handles symbolic links differently. ([#3736])
+
+  - If a path listed in `archive.include` is a symbolic link to a directory, it is now dereferenced and archived. Previously, the path was skipped with a warning.
+  - If a path listed in `archive.include` is a dangling symbolic link, it is now reported according to `on-missing`. Previously, it was silently ignored, even with `on-missing = "error"`.
+  - Within an included directory, symbolic links to directories are now skipped with a warning. Previously, they were archived as empty directories. For example, on macOS with `split-debuginfo = "packed"`, archiving the target directory produced empty `.dSYM` directories, and if the archive was extracted into a target directory, subsequent Cargo builds in it failed.
+
+  Symbolic links to files are still deferenced while archiving.
+
+  Thanks [marcoabreu](https://github.com/marcoabreu) for your first contribution!
+
+### Fixed
+
+- When [querying live status](https://nexte.st/docs/reporting/#live-output) (for example, by pressing `t` or Ctrl-T), nextest now reports a test that doesn't respond. Previously, the count of missing responses was one too low, so a single missing response was never reported. Thanks [marcoabreu](https://github.com/marcoabreu)! ([#3735])
+- If a run is cancelled while a test is waiting to be retried, the progress bar no longer keeps showing a `DELAY` row for that test, and the running test count no longer includes it. Thanks [marcoabreu](https://github.com/marcoabreu)! ([#3735])
+- For the `run-start` and `run-done` [USDT probes](https://nexte.st/docs/integrations/usdt/), `arg1` is now the run ID (a UUID) as a plain string. Previously, it was unintentionally wrapped as `{"ok":"<run ID>"}`. ([#3746])
+
+[#3735]: https://github.com/nextest-rs/nextest/pull/3735
+[#3736]: https://github.com/nextest-rs/nextest/pull/3736
+[#3746]: https://github.com/nextest-rs/nextest/pull/3746
+[#3756]: https://github.com/nextest-rs/nextest/pull/3756
+[#3760]: https://github.com/nextest-rs/nextest/pull/3760
+
+## [0.9.153] - 2026-12-14
+
+This version was not published due to a release issue.
+
 ## [0.9.152] - 2026-11-13
 
 ### Added
@@ -2480,6 +2543,10 @@ Supported in this initial release:
 - [Test retries](https://nexte.st/book/retries.md) and flaky test detection
 - [JUnit support](https://nexte.st/book/junit.md) for integration with other test tooling
 
+<!-- next-url -->
+[0.9.155]: https://github.com/nextest-rs/nextest/releases/tag/cargo-nextest-0.9.155
+[0.9.154]: https://github.com/nextest-rs/nextest/releases/tag/cargo-nextest-0.9.154
+[0.9.153]: https://github.com/nextest-rs/nextest/releases/tag/cargo-nextest-0.9.153
 [0.9.152]: https://github.com/nextest-rs/nextest/releases/tag/cargo-nextest-0.9.152
 [0.9.151]: https://github.com/nextest-rs/nextest/releases/tag/cargo-nextest-0.9.151
 [0.9.150]: https://github.com/nextest-rs/nextest/releases/tag/cargo-nextest-0.9.150

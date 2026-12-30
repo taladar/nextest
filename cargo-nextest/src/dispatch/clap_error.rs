@@ -15,12 +15,16 @@ use nextest_runner::{
     pager::PagedOutput,
     user_config::{
         EarlyUserConfig, UserConfigLocation,
-        elements::{PagerSetting, PaginateSetting, UiConfig},
+        elements::{PagerSetting, PaginateSetting},
     },
     write_str::WriteStr,
 };
-use std::io::{IsTerminal, Write};
-use tracing::debug;
+use std::{
+    env,
+    ffi::OsString,
+    io::{IsTerminal, Write},
+};
+use tracing::{debug, warn};
 
 /// Early arguments extracted before full CLI parsing.
 ///
@@ -134,19 +138,87 @@ impl EarlyArgs {
         UserConfigLocation::from_cli_or_env(self.user_config_file.as_deref())
     }
 
-    /// Returns the effective pager and paginate settings, given the resolved UI
-    /// config.
-    ///
-    /// If `--no-pager` is specified, returns `PaginateSetting::Never`.
-    /// Otherwise, falls back to the resolved config values.
-    pub fn resolve_pager(&self, resolved_ui: &UiConfig) -> (PagerSetting, PaginateSetting) {
+    /// Returns the effective pager and paginate settings, given the pager
+    /// and paginate settings from the user config.
+    // The order of precedence is:
+    //
+    // * `--no-pager`.
+    // * `NEXTEST_PAGER`.
+    // * A non-empty `AI_AGENT` (disables paging).
+    // * The user config.
+    pub fn resolve_pager(
+        &self,
+        config_pager: &PagerSetting,
+        config_paginate: PaginateSetting,
+    ) -> (PagerSetting, PaginateSetting) {
+        self.resolve_pager_with_env(config_pager, config_paginate, &PagerEnv::read())
+    }
+
+    fn resolve_pager_with_env(
+        &self,
+        config_pager: &PagerSetting,
+        config_paginate: PaginateSetting,
+        env: &PagerEnv,
+    ) -> (PagerSetting, PaginateSetting) {
+        let never = (config_pager.clone(), PaginateSetting::Never);
+
         if self.no_pager {
             // --no-pager disables paging entirely.
-            return (resolved_ui.pager.clone(), PaginateSetting::Never);
+            return never;
+        }
+
+        if let Some(value) = &env.nextest_pager {
+            // If the value is invalid, don't fall back to the configured
+            // pager because no one might be available at the tty.
+            let Some(value) = value.to_str() else {
+                warn!(
+                    "NEXTEST_PAGER is not valid UTF-8, so output will not be paged \
+                     (set it to a command like `less -FRX`, or to `cat` to turn off paging)"
+                );
+                return never;
+            };
+            let value = value.trim();
+            // This matches Git, which doesn't page if GIT_PAGER is empty or
+            // `cat`.
+            if matches!(value, "" | "cat") {
+                return never;
+            }
+            return match value.parse::<PagerSetting>() {
+                Ok(pager) => (pager, PaginateSetting::Auto),
+                Err(error) => {
+                    warn!(
+                        "failed to parse NEXTEST_PAGER, so output will not be paged: {error} \
+                         (set it to a command like `less -FRX`, or to `cat` to turn off paging)"
+                    );
+                    never
+                }
+            };
+        }
+
+        // For some inexplicable reason, some coding agents run commands in a
+        // PTY but can't interact with the pager.
+        if env.ai_agent.as_ref().is_some_and(|value| !value.is_empty()) {
+            return never;
         }
 
         // Fall back to resolved config.
-        (resolved_ui.pager.clone(), resolved_ui.paginate)
+        (config_pager.clone(), config_paginate)
+    }
+}
+
+/// The environment variables that affect paging.
+#[derive(Debug)]
+struct PagerEnv {
+    nextest_pager: Option<OsString>,
+    ai_agent: Option<OsString>,
+}
+
+impl PagerEnv {
+    fn read() -> Self {
+        Self {
+            nextest_pager: env::var_os("NEXTEST_PAGER"),
+            ai_agent: env::var_os("AI_AGENT"),
+        }
     }
 }
 
@@ -195,17 +267,14 @@ fn handle_help_output(err: clap::Error, early_args: &EarlyArgs) {
         return;
     }
 
-    let early_config = EarlyUserConfig::load(early_args.user_config_location());
-    if early_config.paginate == PaginateSetting::Never {
-        let _ = std::io::stdout().write_all(help_text.as_bytes());
-        return;
-    }
+    // Logging is normally set up after arguments are parsed, but --help is
+    // translated by clap to a parse error. Without this, warnings about the
+    // pager would be lost.
+    early_args.color.init();
 
-    let mut paged = PagedOutput::request_pager(
-        &early_config.pager,
-        early_config.paginate,
-        &early_config.streampager,
-    );
+    let early_config = EarlyUserConfig::load(early_args.user_config_location());
+    let (pager, paginate) = early_args.resolve_pager(&early_config.pager, early_config.paginate);
+    let mut paged = PagedOutput::request_pager(&pager, paginate, &early_config.streampager);
 
     if let Err(error) = paged.write_str(&help_text) {
         // If writing to pager fails, try stdout directly.
@@ -285,5 +354,155 @@ mod tests {
             matches!(early.color, Color::Auto),
             "--color after -- should be ignored"
         );
+    }
+
+    #[test]
+    fn test_resolve_pager() {
+        let pager = |s: &str| s.parse::<PagerSetting>().expect("pager is valid");
+        let config = pager("config-pager");
+
+        let cases = [
+            // (
+            //     --no-pager value,
+            //     NEXTEST_PAGER,
+            //     AI_AGENT,
+            //     config paginate,
+            //     expected pager,
+            //     expected paginate,
+            // )
+            (
+                false,
+                None,
+                None,
+                PaginateSetting::Auto,
+                config.clone(),
+                PaginateSetting::Auto,
+            ),
+            (
+                false,
+                None,
+                None,
+                PaginateSetting::Never,
+                config.clone(),
+                PaginateSetting::Never,
+            ),
+            (
+                true,
+                None,
+                None,
+                PaginateSetting::Auto,
+                config.clone(),
+                PaginateSetting::Never,
+            ),
+            (
+                true,
+                Some("foo"),
+                None,
+                PaginateSetting::Auto,
+                config.clone(),
+                PaginateSetting::Never,
+            ),
+            (
+                false,
+                Some("foo"),
+                Some("a"),
+                PaginateSetting::Auto,
+                pager("foo"),
+                PaginateSetting::Auto,
+            ),
+            (
+                false,
+                Some("foo"),
+                None,
+                PaginateSetting::Never,
+                pager("foo"),
+                PaginateSetting::Auto,
+            ),
+            (
+                false,
+                Some(":builtin"),
+                None,
+                PaginateSetting::Auto,
+                PagerSetting::Builtin,
+                PaginateSetting::Auto,
+            ),
+            // In cmd.exe, `set NEXTEST_PAGER=:builtin && ...` leaves a space at
+            // the end of the value.
+            (
+                false,
+                Some(":builtin "),
+                None,
+                PaginateSetting::Auto,
+                PagerSetting::Builtin,
+                PaginateSetting::Auto,
+            ),
+            (
+                false,
+                Some(""),
+                None,
+                PaginateSetting::Auto,
+                config.clone(),
+                PaginateSetting::Never,
+            ),
+            (
+                false,
+                Some("cat"),
+                None,
+                PaginateSetting::Auto,
+                config.clone(),
+                PaginateSetting::Never,
+            ),
+            // Only a bare `cat` turns off paging. With arguments, it is run as
+            // a pager.
+            (
+                false,
+                Some("cat -n"),
+                None,
+                PaginateSetting::Auto,
+                pager("cat -n"),
+                PaginateSetting::Auto,
+            ),
+            // The quote is never closed.
+            (
+                false,
+                Some("foo 'x"),
+                None,
+                PaginateSetting::Auto,
+                config.clone(),
+                PaginateSetting::Never,
+            ),
+            (
+                false,
+                None,
+                Some("a"),
+                PaginateSetting::Auto,
+                config.clone(),
+                PaginateSetting::Never,
+            ),
+            (
+                false,
+                None,
+                Some(""),
+                PaginateSetting::Auto,
+                config.clone(),
+                PaginateSetting::Auto,
+            ),
+        ];
+
+        for (no_pager, nextest_pager, ai_agent, config_paginate, pager, paginate) in cases {
+            let early_args = EarlyArgs {
+                no_pager,
+                ..EarlyArgs::default()
+            };
+            let env = PagerEnv {
+                nextest_pager: nextest_pager.map(OsString::from),
+                ai_agent: ai_agent.map(OsString::from),
+            };
+            assert_eq!(
+                early_args.resolve_pager_with_env(&config, config_paginate, &env),
+                (pager, paginate),
+                "no_pager: {no_pager}, env: {env:?}, config paginate: {config_paginate:?}",
+            );
+        }
     }
 }

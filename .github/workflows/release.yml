@@ -13,7 +13,7 @@ on:
 permissions: {}
 
 env:
-  MUKTI_VERSION: "0.8.0"
+  MUKTI_VERSION: "0.8.1"
 
 jobs:
   nextest-filtering-release:
@@ -34,7 +34,7 @@ jobs:
         with:
           toolchain: stable
       - name: Install cargo release
-        uses: taiki-e/install-action@82cd3e7658a6f96c86c0234aeeda1748937cb0a1 # v2.85.13
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-release@0.25.0
       # Publish to crates.io before creating the GitHub release -- if the
@@ -82,7 +82,7 @@ jobs:
         with:
           toolchain: stable
       - name: Install cargo release
-        uses: taiki-e/install-action@82cd3e7658a6f96c86c0234aeeda1748937cb0a1 # v2.85.13
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-release@0.25.0
       - run: ./scripts/cargo-release-publish.sh
@@ -127,7 +127,7 @@ jobs:
         with:
           toolchain: stable
       - name: Install cargo release
-        uses: taiki-e/install-action@82cd3e7658a6f96c86c0234aeeda1748937cb0a1 # v2.85.13
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-release@0.25.0
       - run: ./scripts/cargo-release-publish.sh
@@ -302,7 +302,7 @@ jobs:
 
       - name: Install just on Windows
         if: endsWith(matrix.target, '-pc-windows-msvc')
-        uses: taiki-e/install-action@82cd3e7658a6f96c86c0234aeeda1748937cb0a1 # v2.85.13
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: just
       - name: Download verpatch on Windows
@@ -314,7 +314,7 @@ jobs:
           cd target/unsigned
           cp ../${{ matrix.build-target }}/release/cargo-nextest.exe .
           curl -LsSfO "https://github.com/nextest-rs/mukti/releases/download/verpatch-1.0.10/verpatch-bin-1.0.10.zip"
-          unzip verpatch-bin-1.0.10.zip
+          7z x verpatch-bin-1.0.10.zip
       - name: Add metadata to Windows binary
         if: endsWith(matrix.target, '-pc-windows-msvc')
         # Bash seems to screw up argument parsing for verpatch. We really should
@@ -416,6 +416,15 @@ jobs:
         with:
           persist-credentials: false
           path: nextest
+      - name: Mint release-meta token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        id: release-meta-token
+        with:
+          client-id: ${{ vars.RELEASE_META_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_META_APP_PRIVATE_KEY }}
+          owner: nextest-rs
+          repositories: release-meta
+          permission-contents: write
       - name: Clone release-meta repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -423,7 +432,7 @@ jobs:
           persist-credentials: true
           repository: nextest-rs/release-meta
           ref: main
-          token: ${{ secrets.RELEASE_META_DEPLOY_TOKEN }}
+          token: ${{ steps.release-meta-token.outputs.token }}
           path: release-meta
       - uses: rust-lang/crates-io-auth-action@c6f97d42243bad5fab37ca0427f495c86d5b1a18 # v1.0.5
         id: auth
@@ -433,7 +442,7 @@ jobs:
         with:
           toolchain: stable
       - name: Install cargo release
-        uses: taiki-e/install-action@82cd3e7658a6f96c86c0234aeeda1748937cb0a1 # v2.85.13
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-release@0.25.0
       # The GitHub release must be marked as published (immutable) before Mukti
@@ -525,6 +534,15 @@ jobs:
       - update-release-meta
     runs-on: ubuntu-latest
     steps:
+      - name: Mint release-meta token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        id: release-meta-token
+        with:
+          client-id: ${{ vars.RELEASE_META_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_META_APP_PRIVATE_KEY }}
+          owner: nextest-rs
+          repositories: release-meta
+          permission-contents: write
       - name: Clone release-meta repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -532,7 +550,7 @@ jobs:
           persist-credentials: true
           repository: nextest-rs/release-meta
           ref: main
-          token: ${{ secrets.RELEASE_META_DEPLOY_TOKEN }}
+          token: ${{ steps.release-meta-token.outputs.token }}
           path: release-meta
       - name: Download mukti
         run: |

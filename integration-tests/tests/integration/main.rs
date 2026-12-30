@@ -32,7 +32,18 @@ use nextest_metadata::{
     BinaryListSummary, BuildPlatform, BuildPlatformsSummary, FilterMatch, MismatchReason,
     NextestExitCode, TestCaseName, TestListSummary,
 };
-use std::{borrow::Cow, collections::BTreeSet, fs::File, io::Write, num::NonZero};
+use nextest_runner::{
+    config::core::NextestConfig,
+    list::{BinaryList, TestList},
+    user_config::UserConfig,
+};
+use std::{
+    borrow::Cow,
+    collections::BTreeSet,
+    fs::{self, File},
+    io::Write,
+    num::NonZero,
+};
 use target_spec::{Platform, summaries::TargetFeaturesSummary};
 
 mod cargo_message_format;
@@ -115,6 +126,39 @@ fn test_version_info() {
         host_line.starts_with("host: "),
         "host line starts with 'host: ': {host_line}"
     );
+}
+
+#[test]
+fn test_self_schema() {
+    let env_info = set_env_vars_for_test();
+    let temp_dir = Utf8TempDir::new().expect("created a temp dir");
+
+    for (subcommand, expected) in [
+        ("repo-config", NextestConfig::SCHEMA),
+        ("user-config", UserConfig::SCHEMA),
+        ("test-list", TestList::SCHEMA),
+        ("binary-list", BinaryList::SCHEMA),
+    ] {
+        let output = CargoNextestCli::for_test(&env_info)
+            .args(["self", "schema", subcommand])
+            .output();
+        assert_eq!(
+            output.stdout_as_str(),
+            expected,
+            "`self schema {subcommand}` prints the embedded schema",
+        );
+
+        let path = temp_dir.path().join(format!("{subcommand}.json"));
+        CargoNextestCli::for_test(&env_info)
+            .args(["self", "schema", subcommand, "--output", path.as_str()])
+            .output();
+        let written = fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("read the schema written to {path}: {err}"));
+        assert_eq!(
+            written, expected,
+            "`self schema {subcommand} --output` writes the embedded schema",
+        );
+    }
 }
 
 #[test]
@@ -901,6 +945,48 @@ fn test_run() {
     );
 }
 
+/// Test a run that disables double-spawning.
+///
+/// The results should be the same with and without double-spawning, so (as an
+/// exception to our rule that we don't use `contains`) this test also checks
+/// for the log message.
+#[cfg(unix)]
+#[test]
+fn test_run_without_double_spawn() {
+    let env_info = set_env_vars_for_test();
+
+    let p = TempProject::new(&env_info).unwrap();
+
+    let output = CargoNextestCli::for_test(&env_info)
+        .args([
+            "--manifest-path",
+            p.manifest_path().as_str(),
+            "run",
+            "--workspace",
+            "--all-targets",
+        ])
+        .env("NEXTEST_DOUBLE_SPAWN", "0")
+        .unchecked(true)
+        .output();
+
+    assert_eq!(
+        output.exit_status.code(),
+        Some(NextestExitCode::TEST_RUN_FAILED),
+        "correct exit code for command\n{output}"
+    );
+    assert!(
+        output
+            .stderr_as_str()
+            .contains("NEXTEST_DOUBLE_SPAWN=0 set, disabling double-spawn for test processes"),
+        "double-spawning is disabled\n{output}"
+    );
+    check_run_output_with_junit(
+        &output.stderr,
+        &p.junit_path("default"),
+        RunProperties::empty(),
+    );
+}
+
 /// Test that versioned and glob `-p` and `--exclude` values are supported.
 #[test]
 fn test_run_versioned_and_glob_package_specs() {
@@ -1421,6 +1507,20 @@ fn test_run_from_archive_with_no_includes() {
             .symlink_metadata()
             .map(|_| panic!("file {path} must not be included in the archive"));
     }
+
+    // Cargo creates this directory while building tests, so it must exist, but
+    // its contents must not be archived.
+    let tmpdir_entries: Vec<_> = extracted_target
+        .join(CARGO_TMPDIR)
+        .read_dir_utf8()
+        .expect("CARGO_TARGET_TMPDIR exists after extraction")
+        .map(|entry| entry.unwrap().into_path())
+        .collect();
+    assert_eq!(
+        tmpdir_entries,
+        Vec::<Utf8PathBuf>::new(),
+        "CARGO_TARGET_TMPDIR is empty"
+    );
 }
 
 #[test]
@@ -1458,6 +1558,38 @@ archive.include = [
             .symlink_metadata()
             .map(|_| panic!("file {path} must not be included in the archive"));
     }
+}
+
+/// Included paths that are symlinks are followed. Symlinks found within included
+/// directories are dereferenced, except for symlinks to directories, which are
+/// skipped.
+#[cfg(unix)]
+#[test]
+fn test_run_from_archive_with_symlink_includes() {
+    let env_info = set_env_vars_for_test();
+
+    let config = r#"
+[profile.default]
+archive.include = [
+    { path = "symlink-parent", relative-to = "target" },
+    { path = "top-level-dir-link", relative-to = "target" },
+    { path = "dangling-link", relative-to = "target" },
+]"#;
+    let (_p1, archive_file) = create_archive(&env_info, config, false, "archive_symlink_includes")
+        .expect("archive succeeded");
+    let (_p2, extracted_target, _output) =
+        nextest_from_archive(&env_info, &archive_file, "list", NextestExitCode::OK);
+
+    for path in [NESTED_FILE_SYMLINK, "top-level-dir-link/other-file.txt"] {
+        let contents = std::fs::read_to_string(extracted_target.join(path))
+            .unwrap_or_else(|error| panic!("{path} must be included in the archive: {error}"));
+        assert_eq!(contents, "a test string", "contents of {path}");
+    }
+
+    _ = extracted_target
+        .join(NESTED_DIR_SYMLINK)
+        .symlink_metadata()
+        .map(|_| panic!("symlink to a directory {NESTED_DIR_SYMLINK} must not be archived"));
 }
 
 #[test]
@@ -1653,9 +1785,43 @@ const EXCLUDED_PATH: &str =
 const DIR_AT_DEPTH_0: &str = "depth-0-dir";
 const UDS_PATH: &str = "uds.sock";
 
+/// `CARGO_TARGET_TMPDIR`, relative to the target directory.
+const CARGO_TMPDIR: &str = "tmp";
+const CARGO_TMPDIR_FILE: &str = "tmp/scratch.txt";
+
 const TOP_LEVEL_FILE: &str = "top-level-file.txt";
 const TOP_LEVEL_DIR: &str = "top-level-dir";
 const TOP_LEVEL_DIR_OTHER_FILE: &str = "top-level-dir/other-file.txt";
+
+#[cfg(unix)]
+const NESTED_FILE_SYMLINK: &str = "symlink-parent/file-link";
+#[cfg(unix)]
+const NESTED_DIR_SYMLINK: &str = "symlink-parent/dir-link";
+
+/// Creates symlinks to `TOP_LEVEL_FILE` and `TOP_LEVEL_DIR` within
+/// `symlink-parent`, a top-level symlink to `TOP_LEVEL_DIR`, and a dangling
+/// top-level symlink.
+///
+/// Creating symlinks on Windows requires extra privileges, so this is Unix-only.
+#[cfg(unix)]
+fn create_include_symlinks(target_dir: &Utf8Path) {
+    use std::os::unix::fs::symlink;
+
+    symlink(TOP_LEVEL_DIR, target_dir.join("top-level-dir-link")).unwrap();
+    symlink("does-not-exist", target_dir.join("dangling-link")).unwrap();
+
+    std::fs::create_dir(target_dir.join("symlink-parent")).unwrap();
+    symlink(
+        Utf8Path::new("..").join(TOP_LEVEL_FILE),
+        target_dir.join(NESTED_FILE_SYMLINK),
+    )
+    .unwrap();
+    symlink(
+        Utf8Path::new("..").join(TOP_LEVEL_DIR),
+        target_dir.join(NESTED_DIR_SYMLINK),
+    )
+    .unwrap();
+}
 
 fn create_archive(
     env_info: &TestEnvInfo,
@@ -1701,6 +1867,12 @@ fn create_archive_with_args(
     let top_level_dir_other_file = p.target_dir().join(TOP_LEVEL_DIR_OTHER_FILE);
     std::fs::create_dir(top_level_dir).unwrap();
     std::fs::write(top_level_dir_other_file, "a test string").unwrap();
+
+    std::fs::create_dir_all(p.target_dir().join(CARGO_TMPDIR)).unwrap();
+    std::fs::write(p.target_dir().join(CARGO_TMPDIR_FILE), "a test string").unwrap();
+
+    #[cfg(unix)]
+    create_include_symlinks(p.target_dir());
 
     // This produces a warning.
     std::fs::create_dir_all(p.target_dir().join(DIR_AT_DEPTH_0)).unwrap();
