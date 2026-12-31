@@ -17,10 +17,10 @@
 //! reconnects, takes the grants of running tests back, and asks again for the
 //! waiting ones in their place in rationd's queue.
 
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -56,6 +56,14 @@ pub(crate) const CONTEXT_ENV: &str = "RATION_CONTEXT";
 /// Nextest does the same for each test whose grant got units: the test sees
 /// the units of the enclosing grants and its own.
 pub(crate) const UNITS_ENV: &str = "RATION_UNITS";
+
+/// The environment variable naming the repository that copied source trees
+/// belong to, as JSON: `{"<directory>": "<repo of the history key>"}`.
+///
+/// A tool that copies a tree to work in it (such as cargo-mutants) sets it, so
+/// that the tests run there keep their history with the original repository.
+/// The entry with the longest directory containing the workspace wins.
+const REPOS_ENV: &str = "RATION_REPOS";
 
 /// The units of named resources by resource, as rationd sends them and
 /// [`UNITS_ENV`] carries them. The units are kept as JSON, since nextest
@@ -556,10 +564,32 @@ pub(crate) fn device_number(_path: &Utf8Path) -> Option<String> {
     None
 }
 
-/// Returns the repository part of the history keys: the absolute git common
-/// dir of the workspace, so that all worktrees of a repository share their
-/// history, or the workspace root outside of git.
+/// Returns the repository that `repos`, the JSON object in [`REPOS_ENV`], names
+/// for the source tree `dir`: the entry with the longest directory containing
+/// it. Returns `None` if there is none, or if `repos` is invalid.
+fn copied_repository(repos: &str, dir: &Utf8Path) -> Option<String> {
+    let canonical = |path: &Utf8Path| path.canonicalize_utf8().unwrap_or_else(|_| path.to_owned());
+    let repos: BTreeMap<Utf8PathBuf, String> = serde_json::from_str(repos).ok()?;
+    let dir = canonical(dir);
+    repos
+        .into_iter()
+        .map(|(tree, repo)| (canonical(&tree), repo))
+        .filter(|(tree, repo)| tree.is_absolute() && !repo.is_empty() && dir.starts_with(tree))
+        .max_by_key(|(tree, _)| tree.components().count())
+        .map(|(_, repo)| repo)
+}
+
+/// Returns the repository part of the history keys: the repository
+/// [`REPOS_ENV`] names for the workspace, else the absolute git common dir of
+/// the workspace, so that all worktrees of a repository share their history,
+/// or the workspace root outside of git.
 async fn repository_key(workspace_root: &Utf8Path) -> String {
+    if let Some(repo) = std::env::var(REPOS_ENV)
+        .ok()
+        .and_then(|repos| copied_repository(&repos, workspace_root))
+    {
+        return repo;
+    }
     let output = tokio::process::Command::new("git")
         .arg("rev-parse")
         .arg("--path-format=absolute")
@@ -1611,6 +1641,29 @@ mod tests {
         let expected = String::from_utf8(output.stdout).expect("valid UTF-8");
         assert_eq!(device_number(dir.path()).as_deref(), Some(expected.trim()));
         assert_eq!(device_number(&dir.path().join("missing")), None);
+    }
+
+    #[test]
+    fn copied_trees_belong_to_the_repository_with_the_longest_directory() {
+        let repos = r#"{"/copies/a": "/src/a/.git", "/copies/a/vendor/b": "/src/b/.git"}"#;
+        let repo = |dir: &str| copied_repository(repos, Utf8Path::new(dir));
+        assert_eq!(repo("/copies/a").as_deref(), Some("/src/a/.git"));
+        assert_eq!(repo("/copies/a/crate").as_deref(), Some("/src/a/.git"));
+        assert_eq!(
+            repo("/copies/a/vendor/b/src").as_deref(),
+            Some("/src/b/.git")
+        );
+        assert_eq!(repo("/copies/ab"), None);
+        assert_eq!(repo("/elsewhere"), None);
+    }
+
+    #[test]
+    fn unusable_repository_entries_are_ignored() {
+        let dir = Utf8Path::new("/copies/a");
+        assert_eq!(copied_repository("", dir), None);
+        assert_eq!(copied_repository("/src/a/.git", dir), None);
+        assert_eq!(copied_repository(r#"{"/copies/a": ""}"#, dir), None);
+        assert_eq!(copied_repository(r#"{"": "/src/a/.git"}"#, dir), None);
     }
 
     #[test]
