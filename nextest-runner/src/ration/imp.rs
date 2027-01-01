@@ -17,6 +17,7 @@
 //! reconnects, takes the grants of running tests back, and asks again for the
 //! waiting ones in their place in rationd's queue.
 
+use crate::trace::{Blocker, TRACEPARENT_ENV, Wait};
 use camino::{Utf8Path, Utf8PathBuf};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -25,7 +26,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, warn};
@@ -211,6 +212,10 @@ pub(crate) struct AdmissionRequest {
     pub(crate) claims: Vec<String>,
     /// The cost to use while the key has no history yet.
     pub(crate) default_cost: Option<RationCost>,
+    /// The `traceparent` of the test's span, if it has one. rationd then says
+    /// what the test waits for, and others that wait for the test can link to
+    /// it.
+    pub(crate) trace: Option<String>,
 }
 
 /// A connection to rationd, shared by all tests of a run.
@@ -223,6 +228,9 @@ pub(crate) struct RationClient {
     context: Option<Arc<str>>,
     /// The units of the enclosing grants, from [`UNITS_ENV`].
     inherited_units: Arc<RationUnits>,
+    /// The `traceparent` nextest was started with, for the tests without a
+    /// span of their own. rationd ignores one that isn't valid or recorded.
+    inherited_trace: Option<Arc<str>>,
     gave_up: Arc<AtomicBool>,
 }
 
@@ -253,6 +261,10 @@ impl RationClient {
         let repo = repository_key(workspace_root).await;
         let mut client = Self::connect_at(&socket, repo, context).await?;
         client.inherited_units = Arc::new(inherited_units());
+        client.inherited_trace = std::env::var(TRACEPARENT_ENV)
+            .ok()
+            .filter(|context| !context.is_empty())
+            .map(Into::into);
         Some(client)
     }
 
@@ -304,6 +316,7 @@ impl RationClient {
             repo: repo.into(),
             context: context.map(Into::into),
             inherited_units: Arc::default(),
+            inherited_trace: None,
             gave_up: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -369,8 +382,12 @@ impl RationClient {
     /// until rationd admits it. Any other refusal is
     /// [`Acquired::Refused`]. Dropping the returned future stops waiting; a
     /// grant that arrives later is released at once.
-    pub(crate) async fn acquire(&self, request: AdmissionRequest) -> Acquired {
+    pub(crate) async fn acquire(&self, mut request: AdmissionRequest) -> Acquired {
         let label = request.label.clone();
+        if request.trace.is_none() {
+            request.trace = self.inherited_trace.as_deref().map(str::to_owned);
+        }
+        let mut wait = Wait::default();
         let started = Instant::now();
         // Whether rationd answered at all, so that its silence after that is
         // a wait in its queue rather than a dead rationd.
@@ -378,9 +395,16 @@ impl RationClient {
         let mut refusals = 0;
         loop {
             match self
-                .acquire_once(request.clone(), &label, started, &mut answered)
+                .acquire_once(request.clone(), &label, started, &mut answered, &mut wait)
                 .await
             {
+                Attempt::Done(Acquired::Granted(mut grant)) => {
+                    if let Some((_, until)) = &mut wait.period {
+                        *until = SystemTime::now();
+                    }
+                    grant.wait = wait;
+                    return Acquired::Granted(grant);
+                }
                 Attempt::Done(acquired) => return acquired,
                 Attempt::AskAgain(message) => {
                     let delay = retry_delay(refusals);
@@ -402,10 +426,12 @@ impl RationClient {
         label: &str,
         started: Instant,
         answered: &mut bool,
+        wait: &mut Wait,
     ) -> Attempt {
         if self.gave_up.load(Ordering::Relaxed) {
             return Attempt::Done(Acquired::RunWithout);
         }
+        let asked = SystemTime::now();
         let (events, mut receiver) = mpsc::unbounded_channel();
         let command = Command::Acquire {
             request,
@@ -423,8 +449,14 @@ impl RationClient {
                 tokio::time::timeout(QUEUE_SILENCE_TIMEOUT, receiver.recv()).await
             };
             match event {
-                Ok(Some(AcquireEvent::Queued { position, reason })) => {
+                Ok(Some(AcquireEvent::Queued {
+                    position,
+                    reason,
+                    causes,
+                })) => {
                     *answered = true;
+                    wait.period.get_or_insert((asked, asked));
+                    add_causes(wait, causes);
                     debug!("{label}: waiting for rationd (position {position}): {reason}");
                 }
                 Ok(Some(AcquireEvent::Granted {
@@ -437,6 +469,7 @@ impl RationClient {
                         context,
                         units_env: units_env(&self.inherited_units, units),
                         queued: started.elapsed(),
+                        wait: Wait::default(),
                         commands: self.commands.clone(),
                     }));
                 }
@@ -444,6 +477,7 @@ impl RationClient {
                     // An answer all the same: rationd is there.
                     *answered = true;
                     if refused_for_now(&kind) {
+                        wait.period.get_or_insert((asked, asked));
                         return Attempt::AskAgain(message);
                     }
                     return Attempt::Done(Acquired::Refused(format!("{message} ({kind})")));
@@ -481,10 +515,18 @@ pub(crate) struct RationGrant {
     /// The value of [`UNITS_ENV`] for the test, if the grant got units.
     units_env: Option<String>,
     queued: Duration,
+    /// When and what for the test waited.
+    wait: Wait,
     commands: mpsc::UnboundedSender<Command>,
 }
 
 impl RationGrant {
+    /// Returns when and what for the test waited. What for is only known for
+    /// a traced test.
+    pub(crate) fn wait(&self) -> &Wait {
+        &self.wait
+    }
+
     /// Returns the context token to pass to the test as `RATION_CONTEXT`.
     pub(crate) fn context(&self) -> &str {
         &self.context
@@ -635,6 +677,7 @@ enum AcquireEvent {
     Queued {
         position: u32,
         reason: String,
+        causes: Vec<WireCause>,
     },
     Granted {
         grant: u64,
@@ -647,6 +690,22 @@ enum AcquireEvent {
         message: String,
     },
     Lost,
+}
+
+/// Adds what a `queued` reply says a test waits for to `wait`.
+fn add_causes(wait: &mut Wait, causes: Vec<WireCause>) {
+    for cause in causes {
+        match cause {
+            WireCause::Budget => wait.budget = true,
+            WireCause::Held { resource, trace } => {
+                let blocker = Blocker { resource, trace };
+                if !wait.blockers.contains(&blocker) {
+                    wait.blockers.push(blocker);
+                }
+            }
+            WireCause::Other => {}
+        }
+    }
 }
 
 /// Whether rationd refused a request of `kind` only for the moment, so that
@@ -710,6 +769,8 @@ enum WireRequest<'a> {
         /// place in rationd's queue.
         #[serde(skip_serializing_if = "Option::is_none")]
         queued_since_ms: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        trace: Option<&'a str>,
     },
     Release {
         grant: u64,
@@ -742,6 +803,9 @@ enum WireResponse {
         position: u32,
         #[serde(default)]
         reason: String,
+        /// What it waits for; only sent for a request with a `trace`.
+        #[serde(default)]
+        causes: Vec<WireCause>,
     },
     Granted {
         req: u64,
@@ -763,6 +827,25 @@ enum WireResponse {
         kind: String,
         #[serde(default)]
         message: String,
+    },
+    #[serde(other)]
+    Other,
+}
+
+/// One reason a request is queued. Reasons nextest has no use for are
+/// `Other`.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum WireCause {
+    /// The machine's CPU, memory, GPU, or I/O.
+    Budget,
+    /// Someone holds a resource.
+    Held {
+        #[serde(default)]
+        resource: String,
+        /// The `traceparent` of whoever holds it, if that is traced.
+        #[serde(default)]
+        trace: Option<String>,
     },
     #[serde(other)]
     Other,
@@ -875,6 +958,7 @@ impl Connection {
             label: &waiter.request.label,
             default_cost: waiter.request.default_cost.as_ref(),
             queued_since_ms: again.then_some(waiter.since_ms),
+            trace: waiter.request.trace.as_deref(),
         })
     }
 
@@ -971,13 +1055,16 @@ impl Connection {
                 req,
                 position,
                 reason,
+                causes,
             } => {
                 if let Some(waiter) = self.waiting.get(&req) {
                     // If the waiter is gone, the entry stays until the grant
                     // arrives, which is then released.
-                    _ = waiter
-                        .events
-                        .send(AcquireEvent::Queued { position, reason });
+                    _ = waiter.events.send(AcquireEvent::Queued {
+                        position,
+                        reason,
+                        causes,
+                    });
                 }
                 None
             }
@@ -1237,6 +1324,7 @@ mod tests {
             label: format!("nextest my-crate::tests {test}"),
             claims: vec!["grid:avatars".to_owned()],
             default_cost: None,
+            trace: None,
         }
     }
 
@@ -1296,9 +1384,20 @@ mod tests {
                 acquire["context"], "outer",
                 "nested under the enclosing grant"
             );
+            assert_eq!(
+                acquire["trace"], "the run's span",
+                "without a span of its own"
+            );
             let req = acquire["req"].clone();
             server
-                .send(json!({ "type": "queued", "req": req, "position": 1, "reason": "cpu" }))
+                .send(json!({
+                    "type": "queued", "req": req, "position": 1, "reason": "cpu",
+                    "causes": [
+                        { "kind": "budget" },
+                        { "kind": "held", "resource": "x", "holder": {}, "trace": "other" },
+                        { "kind": "something new" },
+                    ],
+                }))
                 .await;
             server
                 .send(json!({
@@ -1327,6 +1426,7 @@ mod tests {
             RationClient::connect_at(&path, "/repo/.git".to_owned(), Some("outer".to_owned()))
                 .await
                 .expect("connected");
+        client.inherited_trace = Some("the run's span".into());
         // the enclosing grant's units, as `connect` reads them from
         // RATION_UNITS
         client.inherited_units = Arc::new(
@@ -1348,6 +1448,15 @@ mod tests {
         );
         let grant = granted(client.acquire(request(&client, "slow")).await);
         assert_eq!(grant.context(), "inner");
+        let wait = grant.wait();
+        assert!(wait.period.is_some() && wait.budget, "{wait:?}");
+        assert_eq!(
+            wait.blockers,
+            [Blocker {
+                resource: "x".to_owned(),
+                trace: Some("other".to_owned()),
+            }]
+        );
         let units: Value =
             serde_json::from_str(grant.units_env().expect("the grant got units")).expect("JSON");
         assert_eq!(
@@ -1688,6 +1797,7 @@ mod tests {
             label: "l",
             default_cost: Some(&cost),
             queued_since_ms: None,
+            trace: None,
         })
         .expect("encodable");
         let value: Value = serde_json::from_slice(&line).expect("valid JSON");

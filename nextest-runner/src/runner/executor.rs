@@ -45,6 +45,7 @@ use crate::{
     test_command::{ChildAccumulator, ChildFds},
     test_output::{CaptureStrategy, ChildExecutionOutput, ChildOutput, ChildSplitOutput},
     time::{PausableSleep, StopwatchStart},
+    trace::{TRACEPARENT_ENV, TestSpan, Trace},
     usdt::fire_usdt,
 };
 use camino::Utf8PathBuf;
@@ -103,6 +104,9 @@ pub(super) struct ExecutorContext<'a> {
     measure_count: AtomicU64,
     // The device of the target directory, where most of the tests' I/O goes.
     io_device: Option<String>,
+    // The spans of the run and its tests, if whoever started nextest is
+    // traced (fork-only).
+    trace: Option<Trace>,
 }
 
 impl<'a> ExecutorContext<'a> {
@@ -160,6 +164,7 @@ impl<'a> ExecutorContext<'a> {
             measure_dir,
             measure_count: AtomicU64::new(0),
             io_device,
+            trace: Trace::begin(),
         }
     }
 
@@ -295,13 +300,19 @@ impl<'a> ExecutorContext<'a> {
         // time spent queued neither shows as running nor counts toward the
         // slow timeout.
         // A test rationd refused for good fails without being run.
-        let (grant, fallback, refused) =
-            match self.wait_for_admission(&test.instance, &settings).await {
-                Admission::Granted { grant, fallback } => (Some(grant), fallback, None),
-                Admission::RunWithout { fallback } => (None, fallback, None),
-                Admission::Refused(message) => (None, None, Some(message)),
-                Admission::Cancelled => return,
-            };
+        let span = self
+            .trace
+            .as_ref()
+            .map(|trace| trace.test_starts(test.instance.name.as_str()));
+        let (grant, fallback, refused) = match self
+            .wait_for_admission(&test.instance, &settings, span.as_ref())
+            .await
+        {
+            Admission::Granted { grant, fallback } => (Some(grant), fallback, None),
+            Admission::RunWithout { fallback } => (None, fallback, None),
+            Admission::Refused(message) => (None, None, Some(message)),
+            Admission::Cancelled => return,
+        };
 
         let (req_rx_tx, req_rx_rx) = oneshot::channel();
 
@@ -403,6 +414,7 @@ impl<'a> ExecutorContext<'a> {
                 .run_test(
                     packet.clone(),
                     grant.as_ref(),
+                    span.as_ref(),
                     measure_path.as_ref(),
                     &resp_tx,
                     &mut req_rx,
@@ -455,6 +467,17 @@ impl<'a> ExecutorContext<'a> {
             }
         };
 
+        if let (Some(trace), Some(span)) = (&self.trace, &span) {
+            trace.test_ends(
+                span,
+                test.instance.suite_info.binary_id.as_str(),
+                attempt,
+                result_name(last_run_status.result),
+                grant.as_ref().map(RationGrant::wait),
+                last_run_status.result.is_success(),
+            );
+        }
+
         drain_req_rx(req_rx, UnitExecuteStatus::Test(&last_run_status));
         // Release the grant before reporting the result, so that the next
         // test can be admitted as early as possible.
@@ -495,6 +518,7 @@ impl<'a> ExecutorContext<'a> {
         &self,
         test_instance: &TestInstance<'a>,
         settings: &TestSettings<'a>,
+        span: Option<&TestSpan>,
     ) -> Admission {
         let Some(ration) = &self.ration else {
             return Admission::RunWithout { fallback: None };
@@ -515,6 +539,7 @@ impl<'a> ExecutorContext<'a> {
             default_cost: settings
                 .ration_cost()
                 .map(|cost| cost.to_cost(settings.threads_required().compute(self.test_threads))),
+            trace: span.map(TestSpan::traceparent),
         };
         let threads = settings.threads_required().compute(self.test_threads);
         let group = settings.test_group();
@@ -870,6 +895,7 @@ impl<'a> ExecutorContext<'a> {
         &self,
         test: TestPacket<'a>,
         grant: Option<&RationGrant>,
+        span: Option<&TestSpan>,
         measure_path: Option<&Utf8PathBuf>,
         resp_tx: &UnboundedSender<ExecutorEvent<'a>>,
         req_rx: &mut UnboundedReceiver<RunUnitRequest<'a>>,
@@ -880,6 +906,7 @@ impl<'a> ExecutorContext<'a> {
             .run_test_inner(
                 test.clone(),
                 grant,
+                span,
                 measure_path,
                 &mut stopwatch,
                 resp_tx,
@@ -898,10 +925,12 @@ impl<'a> ExecutorContext<'a> {
         }
     }
 
+    #[expect(clippy::too_many_arguments)]
     async fn run_test_inner(
         &self,
         test: TestPacket<'a>,
         grant: Option<&RationGrant>,
+        span: Option<&TestSpan>,
         measure_path: Option<&Utf8PathBuf>,
         stopwatch: &mut StopwatchStart,
         resp_tx: &UnboundedSender<ExecutorEvent<'a>>,
@@ -995,6 +1024,10 @@ impl<'a> ExecutorContext<'a> {
             if let Some(units) = grant.units_env() {
                 command_mut.env(ration::UNITS_ENV, units);
             }
+        }
+        if let Some(span) = span {
+            // What the test traces itself is then below its span.
+            command_mut.env(TRACEPARENT_ENV, span.traceparent());
         }
         if let Some(path) = measure_path {
             // Read by the double-spawn child, which removes it before
@@ -1666,6 +1699,21 @@ enum Admission {
     Refused(String),
     /// The run was cancelled while waiting: don't start the test.
     Cancelled,
+}
+
+/// How a test ended, for its span.
+fn result_name(result: ExecutionResult) -> &'static str {
+    match result {
+        ExecutionResult::Pass => "pass",
+        ExecutionResult::Leak { .. } => "leak",
+        ExecutionResult::Fail {
+            failure_status: FailureStatus::Abort(_),
+            ..
+        } => "abort",
+        ExecutionResult::Fail { .. } => "fail",
+        ExecutionResult::ExecFail => "exec-fail",
+        ExecutionResult::Timeout { .. } => "timeout",
+    }
 }
 
 /// What a test attempt used, for rationd's history. `None` for an attempt

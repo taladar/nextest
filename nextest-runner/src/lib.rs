@@ -43,6 +43,7 @@ mod test_command;
 pub mod test_filter;
 pub mod test_output;
 mod time;
+mod trace;
 #[cfg(feature = "self-update")]
 pub mod update;
 pub mod usdt;
